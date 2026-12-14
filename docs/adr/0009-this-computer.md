@@ -43,7 +43,9 @@ Privileged runs (`packages/executor/src/local.ts`):
   instead of a login shell there.
 
 setuid sudo cannot work from a process with `no_new_privs`, so the systemd user unit no longer sets
-`NoNewPrivileges=yes` (it protected nothing of Sufox's: the broker gains no privileges by itself). After
+`NoNewPrivileges=yes`, nor `LockPersonality=` and `RestrictSUIDSGID=`: they are seccomp filters, and in a
+user service systemd can install those only by turning `no_new_privs` on. They protected nothing of
+Sufox's: the broker gains no privileges by itself. After
 updating, run `sufox init` again and restart the broker; `sufox doctor` and the host's check say so if the
 broker still runs with it.
 

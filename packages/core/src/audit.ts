@@ -32,15 +32,10 @@ export interface AuditQuery {
 const GENESIS = '0'.repeat(64);
 
 export class AuditLog {
-  private last: string;
-
   constructor(
     private readonly db: Database,
     private readonly now: () => number = Date.now,
-  ) {
-    const row = this.db.query('SELECT hash FROM audit_events ORDER BY id DESC LIMIT 1').get() as { hash: string } | null;
-    this.last = row?.hash ?? GENESIS;
-  }
+  ) {}
 
   append(e: AuditInput): void {
     const ts = new Date(this.now()).toISOString();
@@ -54,14 +49,21 @@ export class AuditLog {
       hostAlias: e.hostAlias ?? null,
       details: JSON.parse(details),
     });
-    const hash = sha256Hex(`${this.last}\n${body}`);
+    // The previous hash is read from the file in the same write transaction, not remembered: whatever else
+    // wrote to this database since, the new event links to the event that is really last.
     this.db
-      .query(
-        `INSERT INTO audit_events (ts, type, request_id, session_id, host_id, host_alias, details, prev_hash, hash)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(ts, e.type, e.requestId ?? null, e.sessionId ?? null, e.hostId ?? null, e.hostAlias ?? null, details, this.last, hash);
-    this.last = hash;
+      .transaction(() => {
+        const row = this.db.query('SELECT hash FROM audit_events ORDER BY id DESC LIMIT 1').get() as { hash: string } | null;
+        const prev = row?.hash ?? GENESIS;
+        const hash = sha256Hex(`${prev}\n${body}`);
+        this.db
+          .query(
+            `INSERT INTO audit_events (ts, type, request_id, session_id, host_id, host_alias, details, prev_hash, hash)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(ts, e.type, e.requestId ?? null, e.sessionId ?? null, e.hostId ?? null, e.hostAlias ?? null, details, prev, hash);
+      })
+      .immediate();
   }
 
   query(q: AuditQuery = {}): AuditEventView[] {

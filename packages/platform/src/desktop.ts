@@ -111,9 +111,8 @@ ExecStart=${[exe, ...args].map(quote).join(' ')}
 Restart=on-failure
 RestartSec=2
 # Nothing here is a boundary against other processes of the same user; see docs/security.md.
-# No NoNewPrivileges: sudo on this computer (a host of kind "local") is setuid and needs it off.
-LockPersonality=yes
-RestrictSUIDSGID=yes
+# No NoNewPrivileges, and none of the seccomp-based options (LockPersonality, RestrictSUIDSGID, ...): in a
+# user service they turn no_new_privs on, and then sudo on this computer (a "local" host) cannot work.
 UMask=0077
 
 [Install]

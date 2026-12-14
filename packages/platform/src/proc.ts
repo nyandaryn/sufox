@@ -6,7 +6,7 @@
  * "observed", never as "verified" (spec §3.1).
  */
 import { dlopen, FFIType, ptr } from 'bun:ffi';
-import { readFileSync, readlinkSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, readlinkSync } from 'node:fs';
 import { KNOWN_AGENTS, type ProcessInfo } from '@sufox/shared';
 
 export interface PeerCred {
@@ -18,6 +18,7 @@ export interface PeerCred {
 type Libc = {
   getsockopt(fd: number, level: number, name: number, val: unknown, len: unknown): number;
   prctl(option: number, a: bigint, b: bigint, c: bigint, d: bigint): number;
+  flock(fd: number, op: number): number;
 };
 
 let libc: Libc | null | undefined;
@@ -32,6 +33,7 @@ function getLibc(): Libc | null {
     const lib = dlopen('libc.so.6', {
       getsockopt: { args: [FFIType.i32, FFIType.i32, FFIType.i32, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
       prctl: { args: [FFIType.i32, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64], returns: FFIType.i32 },
+      flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
     });
     libc = lib.symbols as unknown as Libc;
   } catch {
@@ -54,6 +56,40 @@ export function peerCred(fd: number): PeerCred | null {
   const pid = dv.getInt32(0, true);
   if (pid <= 0) return null;
   return { pid, uid: dv.getUint32(4, true), gid: dv.getUint32(8, true) };
+}
+
+const LOCK_EX = 2;
+const LOCK_NB = 4;
+
+/**
+ * Takes an exclusive lock on `path` for as long as this process lives (or until `release`). The kernel
+ * drops it when the process ends, however it ends, so a crashed broker never leaves a stale lock.
+ * `busy`: another process holds it. `unsupported`: no flock here; the caller must decide another way.
+ */
+export function lockInstance(path: string): { state: 'locked'; release(): void } | { state: 'busy' | 'unsupported' } {
+  const c = getLibc();
+  if (!c) return { state: 'unsupported' };
+  const fd = openSync(path, 'a', 0o600);
+  let ok: boolean;
+  try {
+    ok = c.flock(fd, LOCK_EX | LOCK_NB) === 0;
+  } catch {
+    closeSync(fd);
+    return { state: 'unsupported' };
+  }
+  if (!ok) {
+    closeSync(fd);
+    return { state: 'busy' };
+  }
+  let open = true;
+  return {
+    state: 'locked',
+    release() {
+      if (!open) return;
+      open = false;
+      closeSync(fd);
+    },
+  };
 }
 
 const PR_SET_DUMPABLE = 4;

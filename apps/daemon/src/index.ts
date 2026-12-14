@@ -8,8 +8,8 @@
 import { chmodSync, existsSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { type AdminContext, Broker, type ExecutorPort, type OsAuthPort, openDatabase, SettingsStore } from '@sufox/core';
-import { type Connection, listenRpc, type RpcServer } from '@sufox/ipc';
-import { cleanEnv, ensurePrivateDir, exeOf, findUiBinary, hardenProcess, isAlive, notify, polkitOsAuth, readProc, resolvePaths, type SufoxPaths, systemBinary } from '@sufox/platform';
+import { type Connection, listenRpc, type RpcServer, socketAlive } from '@sufox/ipc';
+import { cleanEnv, ensurePrivateDir, exeOf, findUiBinary, hardenProcess, isAlive, lockInstance, notify, polkitOsAuth, readProc, resolvePaths, type SufoxPaths, systemBinary } from '@sufox/platform';
 import { SufoxError } from '@sufox/shared';
 import { ArxVault, FileVault, KeychainVault, type VaultProvider, Vaults } from '@sufox/vault';
 import { adminHandler } from './admin.ts';
@@ -95,6 +95,31 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   const nonDumpable = hardenProcess();
   const paths = opts.paths ?? resolvePaths(env);
   for (const dir of [paths.dataDir, paths.configDir, paths.runtimeDir, paths.keysDir]) ensurePrivateDir(dir);
+  // One broker per state directory, decided before anything is touched: a second one would expire the
+  // first one's requests, remove its scratch directories and write to its audit log.
+  const instance = lockInstance(join(paths.dataDir, 'broker.lock'));
+  if (instance.state === 'busy' || (instance.state === 'unsupported' && (await socketAlive(paths.agentSocket)))) {
+    throw new SufoxError('BROKER_UNAVAILABLE', 'another Sufox broker is already running for this user');
+  }
+  const releaseInstance = () => {
+    if (instance.state === 'locked') instance.release();
+  };
+  try {
+    return await startLocked(opts, env, log, nonDumpable, paths, releaseInstance);
+  } catch (e) {
+    releaseInstance();
+    throw e;
+  }
+}
+
+async function startLocked(
+  opts: DaemonOptions,
+  env: NodeJS.ProcessEnv | Record<string, string | undefined>,
+  log: (line: string) => void,
+  nonDumpable: boolean,
+  paths: SufoxPaths,
+  releaseInstance: () => void,
+): Promise<Daemon> {
   // Scratch directories of executions that a previous broker did not get to remove.
   for (const name of readdirSync(paths.runtimeDir)) if (name.startsWith('x-')) rmSync(join(paths.runtimeDir, name), { recursive: true, force: true });
 
@@ -286,6 +311,7 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       adminServer?.stop();
       await vaults.lockAll();
       db.close();
+      releaseInstance();
     },
   };
 }
