@@ -1,6 +1,6 @@
 # Sufox
 
-**Give AI agents access, not passwords.**
+[Website](https://nyandaryn.github.io/sufox/) · [Install with AI](https://nyandaryn.github.io/sufox/#install) · [Agent instructions](docs/install.md)
 
 Sufox is a local broker between your AI coding agents and `sudo` on your servers. An agent asks for one
 command on one server. You see the server and the exact command in the Sufox window and approve or deny.
@@ -59,7 +59,7 @@ Requirements: Linux x64, OpenSSH client, WebKitGTK 4.1 and GTK 3 (present on cur
 is compiled in a container, so you need no development packages).
 
 ```sh
-bun install
+bun install --frozen-lockfile
 bun tools/build.ts sufox          # dist/sufox: broker, CLI and MCP server in one file
 bun tools/build.ts remote         # dist/sufox-remote-linux-*: the server-side gate for Sufox Remote
 tools/build-desktop.sh            # dist/sufox-desktop: the approval app
@@ -162,6 +162,8 @@ tools/uitest/smoke.sh                  # the real desktop app, in a container wi
 bun tests/manual/agent-flow.ts claude  # a real Claude Code session through MCP (uses your account)
 bun tests/manual/agent-flow.ts codex   # the same with Codex
 ```
+
+For Arx integration tests, set `SUFOX_ARX_REPO` to a local Arx checkout with dependencies installed.
 
 Tests use generated passwords and throwaway containers only. They never touch your keychain, your SSH
 configuration, your agents' settings or your desktop.

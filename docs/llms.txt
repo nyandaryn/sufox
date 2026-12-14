@@ -1,0 +1,11 @@
+# Sufox
+
+> A local Linux desktop broker for human-approved sudo requests from AI agents.
+
+- [Source and build requirements](https://github.com/nyandaryn/sufox)
+- [Installation for AI agents](https://nyandaryn.github.io/sufox/install.md)
+- [Security boundaries](https://nyandaryn.github.io/sufox/security.md)
+- [Agent integrations](https://github.com/nyandaryn/sufox/tree/main/integrations)
+- [Threat model](https://nyandaryn.github.io/sufox/threat-model.md)
+
+Only the user can approve commands in the desktop app. Never ask for credentials.
