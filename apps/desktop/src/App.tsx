@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import fox from '../../../docs/assets/fox.svg';
 import { call, initialView, onEvent } from './api.ts';
 import type { AppState, View } from './types.ts';
 import { Button, cx, ErrorNote, Modal, Note, useAction } from './ui.tsx';
@@ -15,17 +16,6 @@ const NAV: { id: View; label: string }[] = [
   { id: 'activity', label: 'Activity' },
   { id: 'settings', label: 'Settings' },
 ];
-
-function Logo() {
-  return (
-    <svg viewBox="0 0 32 32" className="h-7 w-7" aria-hidden="true">
-      <rect width="32" height="32" rx="7" fill="#18181b" />
-      <path d="M5 5l9 6.5L6.5 18zM27 5l-9 6.5 7.5 6.5z" fill="#f97316" />
-      <path d="M6.5 13h19L16 28z" fill="#f97316" />
-      <path d="M11.5 20h9L16 28z" fill="#fafaf9" />
-    </svg>
-  );
-}
 
 type PanicResult = { deniedPending: number; revokedPermissions: number; stopRequested: { requestId: string; host: string; command: string }[] };
 
@@ -113,7 +103,7 @@ export function App() {
     <div className="flex h-full">
       <aside className="flex w-52 shrink-0 flex-col border-r border-line bg-sunken/70 px-3 py-4">
         <div className="mb-5 flex items-center gap-2 px-2">
-          <Logo />
+          <img src={fox} width={30} height={30} alt="" />
           <span className="text-base font-semibold tracking-tight">Sufox</span>
         </div>
         <nav className="space-y-0.5" aria-label="Sections">

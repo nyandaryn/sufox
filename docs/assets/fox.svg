@@ -1,6 +1,22 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
   <title>Sufox</title>
-  <path fill="#ff812e" d="M1 2l15 11-3 2h14l-3-2L39 2l-2 22-4-3-11 17h-4L7 21l-4 3Z"/>
-  <path fill="#fff5e8" d="m12 27 8 12 8-12z"/>
-  <path stroke="#0b1019" stroke-width="4.5" stroke-linecap="round" d="M13 21h.1m13.8 0h.1M20 39h.1"/>
+  <defs>
+    <linearGradient id="coat" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#ffb853"/>
+      <stop offset=".47" stop-color="#ff8129"/>
+      <stop offset="1" stop-color="#ec430e"/>
+    </linearGradient>
+    <linearGradient id="bib" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#fffcef"/>
+      <stop offset="1" stop-color="#ffc483"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#coat)" d="M11 54Q5 30 8 9Q9 3 15 6Q32 13 48 29Q64 25 80 29Q96 13 113 6Q119 3 120 9Q123 30 117 54L126 76L111 80L117 85L75 118Q64 127 53 118L11 85L17 80L2 76Z"/>
+  <path fill="#a33420" d="M20 51Q16 36 17 19Q30 25 40 37ZM108 51Q112 36 111 19Q98 25 88 37Z"/>
+  <path fill="#301e29" d="M20 51Q16 36 17 19L31 43ZM108 51Q112 36 111 19L97 43Z"/>
+  <path fill="#e24b15" d="M11 54L48 29L30 58L51 87L2 76ZM117 54L80 29L98 58L77 87L126 76Z"/>
+  <path fill="#ff9d39" d="M48 29Q64 25 80 29L64 56Z"/>
+  <path fill="url(#bib)" d="M2 76Q30 65 51 87L64 101L77 87Q98 65 126 76L106 81L113 85L74 114Q64 121 54 114L15 85L22 81Z"/>
+  <path fill="#111927" d="M29 57Q49 56 51 74Q32 75 29 57ZM99 57Q79 56 77 74Q96 75 99 57Z"/>
+  <path fill="#111927" d="M55 97Q64 95 73 97Q78 98 75 103L68 110Q64 114 60 110L53 103Q50 98 55 97Z"/>
 </svg>
