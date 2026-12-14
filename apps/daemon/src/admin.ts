@@ -93,6 +93,8 @@ const S = {
   arxConfigure: z.object({ config: z.object({ serverUrl: z.string().min(1).max(512), email: z.string().min(3).max(254) }).nullable() }),
   arxLogin: z.object({ masterPassword: z.string().min(1).max(1024), totp: z.string().max(16).optional() }),
   arxSearch: z.object({ query: z.string().max(200).default('') }),
+  arxRestore: z.object({ itemId: z.string().min(1).max(128) }),
+  arxSyncSettings: z.object({ patch: z.object({ enabled: z.boolean(), environment: Env, identityFile: z.string().max(4096).nullable() }).partial() }),
   managed: z.object({ target: z.enum(['keychain', 'file']) }),
   permCreate: z.object({
     sessionId: Id,
@@ -245,6 +247,10 @@ export function adminHandler(deps: AdminDeps) {
       return broker.adminArxLogin(q.masterPassword, q.totp, ctx(conn));
     },
     'vaults.arxSearch': (_c, p) => broker.adminArxSearch(parse(S.arxSearch, p).query),
+    'vaults.arxSyncStatus': () => broker.arxSyncView(),
+    'vaults.arxSync': () => broker.adminArxSync(),
+    'vaults.arxRestore': (conn, p) => broker.adminArxRestore(parse(S.arxRestore, p).itemId, ctx(conn)),
+    'vaults.arxSyncSettings': (conn, p) => broker.adminArxSyncSettings(defined(parse(S.arxSyncSettings, p).patch), ctx(conn)),
     'vaults.setManaged': (conn, p) => broker.adminSetManagedVault(parse(S.managed, p).target, ctx(conn)),
     'remote.publicKey': () => broker.adminRemotePublicKey(),
 

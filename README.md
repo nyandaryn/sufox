@@ -37,6 +37,9 @@ against and, as plainly, what it does not.
 - **Temporary permissions**: allow one exact command for one agent session for a while. Off for
   production by default.
 - **Lock and Emergency stop**: refuse everything, revoke permissions, stop running commands.
+- **Servers from Arx**: while Arx is unlocked, Sufox adds and updates servers from its server items by
+  itself and links their sudo passwords. Keep the server's host key in the item (field `host key`) and
+  nothing is left to do by hand; otherwise compare the fingerprint once.
 - **Two modes without a password**: [Restricted](docs/adr/0007-restricted-and-remote.md) (the server
   allows only listed commands) and Sufox Remote (the server checks a signed, short-lived permit for each
   command). One button sets the server up: Sufox logs in once with your own access,
@@ -75,6 +78,11 @@ sufox hosts import        # opens the app on the Servers page
 1. **Add a server** from your SSH config or by hand.
 2. Compare the **fingerprint** with a source you trust (hosting panel, server console) and confirm.
 3. Enter the **sudo password** (or link an Arx item) and press **Test on the server**.
+
+Servers kept in [Arx](docs/adr/0008-arx.md) need none of this: connect Arx in Settings and sign in, and
+its server items appear on the Servers page by themselves, with the password linked. One whose Arx item
+has a `host key` field (the server's `.pub` line or `SHA256:` fingerprint) is ready at once; the others
+wait for you to compare the fingerprint.
 
 Then try it:
 

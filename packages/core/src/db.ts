@@ -127,6 +127,10 @@ const MIGRATIONS: string[] = [
     value TEXT NOT NULL
   );
   `,
+  // 2: hosts kept in step with an Arx "server" item.
+  `
+  ALTER TABLE hosts ADD COLUMN arx TEXT;
+  `,
 ];
 
 export function openDatabase(path: string): Database {

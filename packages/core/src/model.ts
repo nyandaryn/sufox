@@ -37,8 +37,27 @@ export interface HostRecord {
   restrictedActions: string[][] | null;
   remote: RemoteConfig | null;
   sourceAlias: string | null;
+  /** Set when the host is kept in step with a "server" item in Arx. */
+  arx: ArxLink | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/**
+ * What a host took from its Arx item the last time Sufox applied it. A later difference between the item
+ * and this record is a change made in Arx; a difference between the host and this record is a change the
+ * owner made in Sufox, which the sync leaves alone.
+ */
+export interface ArxLink {
+  itemId: string;
+  host: string;
+  port: number;
+  username: string;
+  environment: string | null;
+  /** The item is no longer in Arx (deleted or in the trash). */
+  missing: boolean;
+  /** The sync disabled the host when the item went away, and enables it again if the item comes back. */
+  disabledBySync: boolean;
 }
 
 interface HostRow {
@@ -64,6 +83,7 @@ interface HostRow {
   restricted_actions: string | null;
   remote: string | null;
   source_alias: string | null;
+  arx: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -91,6 +111,7 @@ const hostFromRow = (r: HostRow): HostRecord => ({
   restrictedActions: r.restricted_actions ? (JSON.parse(r.restricted_actions) as string[][]) : null,
   remote: r.remote ? (JSON.parse(r.remote) as RemoteConfig) : null,
   sourceAlias: r.source_alias,
+  arx: r.arx ? (JSON.parse(r.arx) as ArxLink) : null,
   createdAt: r.created_at,
   updatedAt: r.updated_at,
 });
@@ -117,8 +138,8 @@ export class HostStore {
       .query(
         `INSERT INTO hosts (id, alias, hostname, port, ssh_user, host_keys, identity_files, certificate_files, identity_agent,
            environment, mode, enabled, verified_at, credential_ref, credential_state, sudo_path, probe, exec_policy,
-           allow_interpreters, restricted_actions, remote, source_alias, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           allow_interpreters, restricted_actions, remote, source_alias, arx, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET alias=excluded.alias, hostname=excluded.hostname, port=excluded.port,
            ssh_user=excluded.ssh_user, host_keys=excluded.host_keys, identity_files=excluded.identity_files,
            certificate_files=excluded.certificate_files, identity_agent=excluded.identity_agent,
@@ -127,7 +148,7 @@ export class HostStore {
            credential_state=excluded.credential_state, sudo_path=excluded.sudo_path, probe=excluded.probe,
            exec_policy=excluded.exec_policy, allow_interpreters=excluded.allow_interpreters,
            restricted_actions=excluded.restricted_actions, remote=excluded.remote,
-           source_alias=excluded.source_alias, updated_at=excluded.updated_at`,
+           source_alias=excluded.source_alias, arx=excluded.arx, updated_at=excluded.updated_at`,
       )
       .run(
         h.id,
@@ -152,6 +173,7 @@ export class HostStore {
         h.restrictedActions ? JSON.stringify(h.restrictedActions) : null,
         h.remote ? JSON.stringify(h.remote) : null,
         h.sourceAlias,
+        h.arx ? JSON.stringify(h.arx) : null,
         h.createdAt,
         h.updatedAt,
       );
@@ -539,6 +561,16 @@ export interface Settings {
   notifications: boolean;
   fileVaultAutoLockMinutes: number;
   arx: { serverUrl: string; email: string } | null;
+  /** Keeping hosts in step with the "server" items of Arx while Arx is unlocked. */
+  arxSync: ArxSyncSettings;
+}
+
+export interface ArxSyncSettings {
+  enabled: boolean;
+  /** For a server whose item has no "environment" field. Production asks the most of an approver. */
+  environment: Environment;
+  /** The private key file to log in with; `null`: the SSH agent and the default keys. */
+  identityFile: string | null;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -551,6 +583,7 @@ export const DEFAULT_SETTINGS: Settings = {
   notifications: true,
   fileVaultAutoLockMinutes: 0,
   arx: null,
+  arxSync: { enabled: true, environment: 'production', identityFile: null },
 };
 
 export class SettingsStore {
@@ -569,7 +602,12 @@ export class SettingsStore {
     if (!raw) return structuredClone(DEFAULT_SETTINGS);
     try {
       const parsed = JSON.parse(raw) as Partial<Settings>;
-      return { ...structuredClone(DEFAULT_SETTINGS), ...parsed, permissions: { ...DEFAULT_SETTINGS.permissions, ...(parsed.permissions ?? {}) } };
+      return {
+        ...structuredClone(DEFAULT_SETTINGS),
+        ...parsed,
+        permissions: { ...DEFAULT_SETTINGS.permissions, ...(parsed.permissions ?? {}) },
+        arxSync: { ...DEFAULT_SETTINGS.arxSync, ...(parsed.arxSync ?? {}) },
+      };
     } catch {
       return structuredClone(DEFAULT_SETTINGS);
     }

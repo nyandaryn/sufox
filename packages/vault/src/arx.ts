@@ -34,6 +34,62 @@ export interface ArxItemSummary {
   fields: string[];
 }
 
+/**
+ * A "server" item as Sufox keeps it in step: where the server is and which account the password belongs
+ * to. No password: only whether there is one.
+ */
+export interface ArxServerItem {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  hasPassword: boolean;
+  /** Public host keys the owner keeps in the item (custom field "host key"): `{type, key}` in OpenSSH form. */
+  hostKeys: { type: string; key: string }[];
+  /** `SHA256:` fingerprints from the same field, for when the owner keeps only the fingerprint. */
+  hostKeyFingerprints: string[];
+  /** Custom field "environment", as written; checked by the caller. */
+  environment: string | null;
+}
+
+export interface ArxServerList {
+  servers: ArxServerItem[];
+  /** Ids of server items in the trash. */
+  trashed: string[];
+  /** Ids of items that could not be decrypted or parsed: neither present nor known to be gone. */
+  unreadable: string[];
+}
+
+const HOST_KEY_FIELDS = new Set(['host key', 'host keys', 'hostkey', 'hostkeys', 'ssh host key', 'ssh host keys', 'host fingerprint', 'fingerprint', 'known_hosts']);
+const ENVIRONMENT_FIELDS = new Set(['environment', 'env']);
+const KEY_TYPE = /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)$/;
+
+/** Reads host keys out of free text: `known_hosts` lines, `.pub` lines or bare `SHA256:` fingerprints. */
+export function parseHostKeyText(text: string): { keys: { type: string; key: string }[]; fingerprints: string[] } {
+  const keys: { type: string; key: string }[] = [];
+  const fingerprints: string[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const tokens = line.trim().split(/\s+/).filter(Boolean);
+    if (tokens[0]?.startsWith('#')) continue;
+    for (let i = 0; i < tokens.length; i++) {
+      const t = tokens[i] as string;
+      const fp = /^SHA256:([A-Za-z0-9+/]{43})=?$/.exec(t);
+      if (fp) {
+        fingerprints.push(`SHA256:${fp[1]}`);
+        continue;
+      }
+      const next = tokens[i + 1];
+      if (KEY_TYPE.test(t) && next && /^AAAA[A-Za-z0-9+/]+=*$/.test(next) && next.length <= 8192) {
+        keys.push({ type: t, key: next });
+        i++;
+      }
+    }
+  }
+  const uniq = <T>(xs: T[], k: (x: T) => string) => [...new Map(xs.map((x) => [k(x), x])).values()];
+  return { keys: uniq(keys, (k) => k.key).slice(0, 16), fingerprints: uniq(fingerprints, (f) => f).slice(0, 16) };
+}
+
 interface Kdf {
   type: 'argon2id';
   iterations: number;
@@ -143,6 +199,10 @@ export class ArxVault implements VaultProvider {
   constructor(config: ArxConfig | null = null, fetchFn: typeof fetch = globalThis.fetch.bind(globalThis)) {
     this.config = config ? { serverUrl: normalizeServerUrl(config.serverUrl), email: config.email.trim().toLowerCase() } : null;
     this.fetchFn = fetchFn;
+  }
+
+  get unlocked(): boolean {
+    return this.session !== null;
   }
 
   getConfig(): ArxConfig | null {
@@ -382,6 +442,54 @@ export class ArxVault implements VaultProvider {
     }
     // Server items are what a sudo password belongs to: they come first.
     return out.sort((a, b) => Number(b.type === 'server') - Number(a.type === 'server') || a.name.localeCompare(b.name)).slice(0, limit);
+  }
+
+  /**
+   * Every "server" item, after a successful sync: the list Sufox keeps its hosts in step with. A failed
+   * sync throws instead of answering from the cache, so a server that is merely unreachable is never taken
+   * for one removed from Arx.
+   */
+  async serverItems(): Promise<ArxServerList> {
+    const s = this.need();
+    await this.sync();
+    const out: ArxServerList = { servers: [], trashed: [], unreadable: [] };
+    for (const record of s.items.values()) {
+      const item = await this.decryptItem(s, record);
+      if (!item) {
+        out.unreadable.push(record.id);
+        continue;
+      }
+      if (item.type !== 'server') continue;
+      if (typeof item.trashedAt === 'string') {
+        out.trashed.push(record.id);
+        continue;
+      }
+      const server = (item.server ?? {}) as Record<string, unknown>;
+      const host = typeof server.host === 'string' ? server.host.trim() : '';
+      const username = typeof server.username === 'string' ? server.username.trim() : '';
+      const port = server.port === undefined || server.port === null ? 22 : server.port;
+      if (!host || !username || typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
+        out.unreadable.push(record.id);
+        continue;
+      }
+      const fields = Array.isArray(item.fields) ? (item.fields as { name?: unknown; value?: unknown }[]) : [];
+      const named = (names: Set<string>) => fields.filter((f) => typeof f?.name === 'string' && typeof f.value === 'string' && names.has(f.name.trim().toLowerCase())).map((f) => f.value as string);
+      const keyText = named(HOST_KEY_FIELDS).join('\n');
+      const parsed = parseHostKeyText(keyText);
+      out.servers.push({
+        id: record.id,
+        name: typeof item.name === 'string' ? item.name.slice(0, 200) : '',
+        host: host.slice(0, 253),
+        port,
+        username: username.slice(0, 64),
+        hasPassword: typeof server.password === 'string' && server.password !== '',
+        hostKeys: parsed.keys,
+        hostKeyFingerprints: parsed.fingerprints,
+        environment: named(ENVIRONMENT_FIELDS)[0]?.trim().toLowerCase().slice(0, 32) ?? null,
+      });
+    }
+    out.servers.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+    return out;
   }
 
   async describe(locator: string): Promise<ArxItemSummary | null> {

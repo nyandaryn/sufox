@@ -139,3 +139,22 @@ export function loginItem(name: string, username: string, password: string, extr
     ...extra,
   };
 }
+
+/** An Arx 0.4 "server" item: address, account and its password. */
+export function serverItem(name: string, server: { host: string; port?: number; username: string; password: string }, extra: Record<string, unknown> = {}) {
+  const now = new Date().toISOString();
+  return {
+    type: 'server',
+    name,
+    notes: '',
+    favorite: false,
+    folderId: null,
+    fields: [],
+    createdAt: now,
+    updatedAt: now,
+    trashedAt: null,
+    server: { host: server.host, port: server.port ?? 22, username: server.username, password: server.password, sshKeyId: null },
+    passwordHistory: [],
+    ...extra,
+  };
+}

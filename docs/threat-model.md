@@ -108,11 +108,11 @@ Each one is enforced in code and has a test.
 
 ### From the network (C)
 
-| Attack                        | Answer                                                                                                                                                                             |
-| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Impersonate the server        | `StrictHostKeyChecking=yes` against pinned keys only; no trust-on-first-use at run time; the password is not sent (I5)                                                             |
-| First contact interception    | Possible in principle, as for any SSH client. The app shows the scanned fingerprints next to what `known_hosts` already holds and asks the person to compare with a trusted source |
-| Downgrade or option injection | The command line is fixed; `-F /dev/null`                                                                                                                                          |
+| Attack                        | Answer                                                                                                                                                                                                                                                                                                                                    |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Impersonate the server        | `StrictHostKeyChecking=yes` against pinned keys only; no trust-on-first-use at run time; the password is not sent (I5)                                                                                                                                                                                                                    |
+| First contact interception    | Possible in principle, as for any SSH client. The app shows the scanned fingerprints next to what `known_hosts` already holds and asks the person to compare with a trusted source. A server synced from Arx is pinned without the person only with a host key or fingerprint written in its Arx item, and then only the key that matches |
+| Downgrade or option injection | The command line is fixed; `-F /dev/null`                                                                                                                                                                                                                                                                                                 |
 
 ### From the server (D)
 

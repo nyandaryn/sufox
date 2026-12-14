@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import { call, isApiError } from '../api.ts';
-import type { AdminHost, AppState, ArxItem, Environment, HostKey, Inspection } from '../types.ts';
+import type { AdminHost, AppState, ArxItem, ArxSyncView, Environment, HostKey, Inspection } from '../types.ts';
 import { Badge, Button, Card, Code, cx, Empty, EnvBadge, ErrorNote, Field, Input, Modal, Note, PageHeader, Select, Toggle, useAction, visible } from '../ui.tsx';
 
 const ENVS: Environment[] = ['development', 'staging', 'production', 'other'];
 
 function readiness(h: AdminHost): { tone: 'ok' | 'warn' | 'danger' | 'neutral'; text: string } {
+  if (h.arx?.missing) return { tone: 'warn', text: 'removed from Arx' };
   if (!h.enabled) return { tone: 'neutral', text: 'disabled' };
   if (h.bound === false) return { tone: 'danger', text: 'changed outside Sufox' };
   if (!h.verifiedAt) return { tone: 'warn', text: 'not verified' };
@@ -691,6 +692,11 @@ function HostCard({ h, state, onChange }: { h: AdminHost; state: AppState; onCha
         <span className="text-base font-semibold tracking-tight">{h.alias}</span>
         <EnvBadge env={h.environment} />
         {h.mode !== 'password' ? <Badge>{h.mode === 'restricted' ? 'restricted' : 'remote'}</Badge> : null}
+        {h.arx ? (
+          <Badge tone="accent" title="Kept in step with a server item in Arx">
+            Arx
+          </Badge>
+        ) : null}
         <span className="selectable min-w-0 flex-1 truncate font-mono text-xs text-muted">
           {h.sshUser}@{h.hostname}:{h.port}
         </span>
@@ -700,6 +706,17 @@ function HostCard({ h, state, onChange }: { h: AdminHost; state: AppState; onCha
 
       {open ? (
         <div className="space-y-5 border-t border-line px-5 py-4">
+          {h.arx?.missing ? <Note tone="warn">This server was removed from Arx, so Sufox disabled it. Restore the item in Arx to use it again, or remove the server here.</Note> : null}
+          {!h.verifiedAt && h.bound !== false ? (
+            <Note tone="warn">
+              {h.arx ? 'Added from Arx. ' : ''}Sufox does not connect to this server until you compare its host key fingerprint with a source you trust.
+              <div className="mt-2">
+                <Button variant="primary" onClick={() => setReverify(true)}>
+                  Compare the fingerprint
+                </Button>
+              </div>
+            </Note>
+          ) : null}
           {h.bound === false ? (
             <Note tone="danger">
               The stored settings of this server no longer match what you verified: something changed them outside Sufox. Requests are refused until you verify the server again.
@@ -794,7 +811,9 @@ function HostCard({ h, state, onChange }: { h: AdminHost; state: AppState; onCha
           <div className="flex justify-end border-t border-line pt-3">
             {confirmDelete ? (
               <div className="flex items-center gap-2 text-sm">
-                <span>Remove {h.alias} and its stored password?</span>
+                <span>
+                  Remove {h.alias} and its stored password?{h.arx && !h.arx.missing ? ' It will not be added from Arx again unless you bring it back on this page.' : ''}
+                </span>
                 <Button onClick={() => setConfirmDelete(false)}>Keep</Button>
                 <Button variant="danger" busy={remove.busy} onClick={() => void remove.run()}>
                   Remove
@@ -810,6 +829,69 @@ function HostCard({ h, state, onChange }: { h: AdminHost; state: AppState; onCha
         </div>
       ) : null}
       {reverify ? <AddServer reverify={h} onClose={() => setReverify(false)} onAdded={onChange} /> : null}
+    </Card>
+  );
+}
+
+function ArxSyncPanel({ state, tick, onChange }: { state: AppState; tick: number; onChange: () => void }) {
+  const arx = state.vaults.find((v) => v.id === 'arx');
+  const [view, setView] = useState<ArxSyncView | null>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `tick` changes when the broker reports a change
+  useEffect(() => {
+    if (arx?.configured) void call<ArxSyncView>('vaults.arxSyncStatus').then(setView, () => setView(null));
+  }, [arx?.configured, arx?.locked, tick]);
+  const sync = useAction(async () => {
+    setView(await call<ArxSyncView>('vaults.arxSync'));
+    onChange();
+  });
+  const restore = useAction(async (itemId: string) => {
+    setView(await call<ArxSyncView>('vaults.arxRestore', { itemId }));
+    onChange();
+  });
+  if (!arx?.configured || !view) return null;
+  const toneOrder = { danger: 0, warn: 1, info: 2 } as const;
+  const notes = [...view.notes].sort((a, b) => toneOrder[a.tone] - toneOrder[b.tone]);
+  return (
+    <Card className="mb-4">
+      <div className="flex flex-wrap items-center gap-3 px-5 py-3">
+        <span className="text-sm font-medium">Servers from Arx</span>
+        {!view.enabled ? (
+          <span className="text-xs text-muted">Off. Turn it on in Settings, under Arx.</span>
+        ) : !view.ready ? (
+          <span className="text-xs text-muted">Arx is locked. Sign in to Arx in Settings and Sufox picks up your servers from there.</span>
+        ) : (
+          <span className="text-xs text-muted">
+            {view.servers} in Arx · {view.running ? 'syncing…' : view.at ? `synced ${new Date(view.at).toLocaleTimeString()}` : 'not synced yet'} · every minute while Arx is unlocked
+          </span>
+        )}
+        <span className="flex-1" />
+        {view.enabled && view.ready ? (
+          <Button onClick={() => void sync.run()} busy={sync.busy || view.running}>
+            Sync now
+          </Button>
+        ) : null}
+      </div>
+      {view.error || notes.length > 0 || view.ignored.length > 0 || sync.error || restore.error ? (
+        <div className="space-y-2 border-t border-line px-5 py-3 text-xs">
+          {view.error && view.enabled ? <p className="text-danger">The last sync failed: {view.error}</p> : null}
+          <ErrorNote error={sync.error ?? restore.error} />
+          {notes.map((n) => (
+            <p key={n.itemId + n.text} className={n.tone === 'danger' ? 'text-danger' : n.tone === 'warn' ? 'text-warn' : 'text-muted'}>
+              <span className="font-medium">{visible(n.name)}</span>: {n.text}
+            </p>
+          ))}
+          {view.ignored.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <span className="text-muted">Removed here, not added again:</span>
+              {view.ignored.map((x) => (
+                <Button key={x.itemId} variant="ghost" onClick={() => void restore.run(x.itemId)} title="Add this server from Arx again">
+                  {visible(x.name)} ↺
+                </Button>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
     </Card>
   );
 }
@@ -843,6 +925,7 @@ export function ServersView({ state, tick }: { state: AppState; tick: number }) 
         }
       />
       <ErrorNote error={error} />
+      <ArxSyncPanel state={state} tick={tick} onChange={() => void reload()} />
       {hosts?.length === 0 ? (
         <Empty title="No servers yet">Add a server from your SSH config, check its fingerprint and give Sufox the sudo password. After that your agents can ask to run commands there.</Empty>
       ) : (

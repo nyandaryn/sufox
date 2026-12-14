@@ -56,9 +56,11 @@ import {
   VERSION,
 } from '@sufox/shared';
 import { type EffectiveConfig, identityFingerprint, type KnownState, type PinnedHostKey } from '@sufox/ssh';
-import { type ArxItemSummary, ArxVault, arxLocator, FileVault, type Vaults } from '@sufox/vault';
+import { type ArxItemSummary, type ArxServerItem, ArxVault, arxLocator, FileVault, type Vaults } from '@sufox/vault';
+import { arxAlias, arxEnvironment, arxFullKeys, arxHasKeyInfo, arxVouched } from './arx-sync.ts';
 import { AuditLog, type AuditQuery } from './audit.ts';
 import {
+  type ArxLink,
   type BatchRecord,
   BatchStore,
   type Decision,
@@ -168,6 +170,31 @@ export interface AdminHostView {
   bound: boolean | null;
   /** Restricted and Remote modes: whether the server was set up and Sufox uses its own account there. `null` in Password mode. */
   setUp: boolean | null;
+  /** Kept in step with this Arx item; `missing` once it is gone from Arx. */
+  arx: { itemId: string; missing: boolean } | null;
+}
+
+export interface ArxSyncNote {
+  itemId: string;
+  name: string;
+  tone: 'info' | 'warn' | 'danger';
+  text: string;
+}
+
+export interface ArxSyncView {
+  enabled: boolean;
+  /** Arx is connected and unlocked, so a sync can run. */
+  ready: boolean;
+  running: boolean;
+  /** When the last sync finished, and whether it reached Arx. */
+  at: string | null;
+  error: string | null;
+  /** Server items seen in Arx by the last sync. */
+  servers: number;
+  /** What the last sync could not do by itself: the owner's part. */
+  notes: ArxSyncNote[];
+  /** Items whose host the owner removed: not added again until brought back. */
+  ignored: { itemId: string; name: string }[];
 }
 
 export interface RegisterHostInput {
@@ -196,6 +223,10 @@ export interface ApproveInput {
 }
 
 const LOCKED_KEY = 'locked';
+const ARX_IGNORED_KEY = 'arx-sync-ignored';
+const ARX_SYNC_INTERVAL_MS = 60_000;
+/** A failed attempt to check a server's key against Arx is repeated no sooner than this. */
+const ARX_RETRY_MS = 10 * 60_000;
 const SIGNING_KEY_LOCATOR = 'remote/signing-key';
 const bindingLocator = (hostId: string) => `binding/${hostId}`;
 const RESULT_TTL_MS = 30 * 60_000;
@@ -218,6 +249,11 @@ export class Broker {
   private readonly rate = new RateLimiter(LIMITS.requestsPerMinute, 60_000);
   private readonly denials = new Map<string, number[]>();
   private sweeper: ReturnType<typeof setInterval> | null = null;
+  private arxTimer: ReturnType<typeof setInterval> | null = null;
+  private arxRun: Promise<ArxSyncView> | null = null;
+  private arxLast: { at: string | null; error: string | null; servers: number; notes: ArxSyncNote[] } = { at: null, error: null, servers: 0, notes: [] };
+  /** Item id -> what was last tried to verify its host from Arx, and when: no key scan every minute. */
+  private readonly arxAttempts = new Map<string, { sig: string; at: number }>();
   private uiConnections = 0;
   private lockReason: string | null = null;
 
@@ -270,6 +306,8 @@ export class Broker {
     this.audit.append({ type: 'broker.started', details: { version: VERSION, locked: this.locked } });
     this.sweeper = setInterval(() => this.sweep(), 1000);
     this.sweeper.unref?.();
+    this.arxTimer = setInterval(() => void this.syncArx('timer').catch(() => {}), ARX_SYNC_INTERVAL_MS);
+    this.arxTimer.unref?.();
     const file = this.fileVault();
     if (file) file.autoLockMinutes = this.settings.fileVaultAutoLockMinutes;
   }
@@ -277,6 +315,8 @@ export class Broker {
   stop(): void {
     if (this.sweeper) clearInterval(this.sweeper);
     this.sweeper = null;
+    if (this.arxTimer) clearInterval(this.arxTimer);
+    this.arxTimer = null;
     for (const ac of this.running.values()) ac.abort();
   }
 
@@ -1206,7 +1246,8 @@ export class Broker {
   }
 
   private bindingValue(h: HostRecord): string {
-    return sha256Hex(canonicalJson({ identity: hostSnapshot(h), credentialRef: h.credentialRef, remote: h.remote, sudoPath: h.sudoPath }));
+    // The Arx item is bound too: pointing a host at another item in the database must not let the sync move it.
+    return sha256Hex(canonicalJson({ identity: hostSnapshot(h), credentialRef: h.credentialRef, remote: h.remote, sudoPath: h.sudoPath, ...(h.arx ? { arxItem: h.arx.itemId } : {}) }));
   }
 
   /**
@@ -1604,6 +1645,7 @@ export class Broker {
       sourceAlias: h.sourceAlias,
       bound: h.verifiedAt ? await this.boundState(h) : null,
       setUp: h.mode === 'password' ? null : this.adopted(h),
+      arx: h.arx ? { itemId: h.arx.itemId, missing: h.arx.missing } : null,
     };
   }
 
@@ -1705,6 +1747,7 @@ export class Broker {
       restrictedActions: null,
       remote: null,
       sourceAlias: input.sourceAlias ?? null,
+      arx: null,
       createdAt: iso,
       updatedAt: iso,
     };
@@ -1840,6 +1883,8 @@ export class Broker {
     }
     this.hosts.delete(id);
     this.deps.db.query('DELETE FROM settings WHERE key = ?').run(`setup:${id}`);
+    // Removed on purpose: the next sync must not bring it back.
+    if (h.arx && !h.arx.missing) this.arxSetIgnored([...this.arxIgnored().filter((x) => x.itemId !== h.arx?.itemId), { itemId: h.arx.itemId, name: h.alias }]);
     this.audit.append({ type: 'host.deleted', hostId: id, hostAlias: h.alias, details: { channel: ctx.channel } });
     this.emit('hosts', null);
   }
@@ -2016,12 +2061,399 @@ export class Broker {
     await arx.login(masterPassword, totp);
     this.audit.append({ type: 'vault.unlocked', details: { vault: 'arx', channel: ctx.channel } });
     this.emit('state', this.status());
+    void this.syncArx('login').catch(() => {});
   }
 
   async adminArxSearch(query: string): Promise<ArxItemSummary[]> {
     const arx = this.arxVault();
     if (!arx) throw new SufoxError('VAULT_UNAVAILABLE', 'Arx is not available');
     return arx.search(query);
+  }
+
+  // ------------------------------------------------------------------------------ Arx: server sync
+
+  private arxIgnored(): { itemId: string; name: string }[] {
+    try {
+      const raw = JSON.parse(this.settingsStore.getRaw(ARX_IGNORED_KEY) ?? '[]') as unknown;
+      return Array.isArray(raw) ? raw.filter((x): x is { itemId: string; name: string } => typeof x?.itemId === 'string' && typeof x?.name === 'string') : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private arxSetIgnored(list: { itemId: string; name: string }[]): void {
+    this.settingsStore.setRaw(ARX_IGNORED_KEY, JSON.stringify(list.slice(-500)));
+  }
+
+  arxSyncView(): ArxSyncView {
+    const arx = this.arxVault();
+    return {
+      enabled: this.settings.arxSync.enabled,
+      ready: !!arx?.getConfig() && arx.unlocked,
+      running: this.arxRun !== null,
+      ...structuredClone(this.arxLast),
+      ignored: this.arxIgnored(),
+    };
+  }
+
+  /**
+   * Brings the hosts in line with the "server" items of Arx: a new item becomes a host linked to it, a
+   * changed address or account is applied, a removed item disables its host. A host is verified without
+   * the owner only when the item itself names the server's host key; otherwise it waits, unverified, for
+   * the owner to compare the fingerprint. Runs every minute while Arx is unlocked, after signing in to Arx
+   * and on request. Never more than one at a time.
+   */
+  async syncArx(trigger: 'timer' | 'login' | 'ui' | 'settings'): Promise<ArxSyncView> {
+    const arx = this.arxVault();
+    if (trigger !== 'ui' && (!this.settings.arxSync.enabled || !arx?.unlocked || this.locked)) return this.arxSyncView();
+    if (this.arxRun) return this.arxRun;
+    const run = (async () => {
+      // Yield first, so `arxRun` is set before anything here can finish and clear it.
+      await Promise.resolve();
+      try {
+        if (!arx?.getConfig()) throw new SufoxError('INVALID_REQUEST', 'Arx is not connected');
+        if (!this.settings.arxSync.enabled) throw new SufoxError('INVALID_REQUEST', 'servers are not synced from Arx: turn it on in Settings');
+        this.requireUnlocked();
+        const list = await arx.serverItems();
+        const notes: ArxSyncNote[] = [];
+        await this.applyArx(list.servers, new Set(list.unreadable), notes);
+        this.arxLast = { at: this.iso(), error: null, servers: list.servers.length, notes };
+      } catch (e) {
+        this.arxLast = { ...this.arxLast, at: this.iso(), error: e instanceof SufoxError ? e.message : 'the sync failed' };
+        if (trigger === 'ui') throw e;
+      } finally {
+        this.arxRun = null;
+        this.emit('hosts', null);
+      }
+      return this.arxSyncView();
+    })();
+    this.arxRun = run;
+    return run;
+  }
+
+  private async applyArx(servers: ArxServerItem[], unreadable: Set<string>, notes: ArxSyncNote[]): Promise<void> {
+    const ignored = new Set(this.arxIgnored().map((x) => x.itemId));
+    const seen = new Set<string>();
+    const probeAfter: string[] = [];
+    for (const item of servers) {
+      seen.add(item.id);
+      const note = (tone: ArxSyncNote['tone'], text: string) => notes.push({ itemId: item.id, name: item.name || item.host, tone, text });
+      try {
+        const hosts = this.hosts.list();
+        const linked = hosts.find((h) => h.arx?.itemId === item.id);
+        if (linked) {
+          if (await this.arxUpdate(linked, item, note)) probeAfter.push(linked.id);
+          continue;
+        }
+        if (ignored.has(item.id)) continue;
+        const ref = `arx:${item.id}`;
+        const same = hosts.find((h) => !h.arx && (h.credentialRef === ref || h.credentialRef?.startsWith(`${ref}/`) || (h.hostname.toLowerCase() === item.host.toLowerCase() && h.port === item.port)));
+        if (same) await this.arxAdopt(same, item, note);
+        else {
+          const id = await this.arxCreate(item, new Set(hosts.map((h) => h.alias)), note);
+          if (id) probeAfter.push(id);
+        }
+      } catch (e) {
+        note('danger', e instanceof SufoxError ? e.message : 'could not be applied');
+      }
+    }
+    for (const h of this.hosts.list()) {
+      if (!h.arx || seen.has(h.arx.itemId)) continue;
+      if (unreadable.has(h.arx.itemId)) {
+        notes.push({ itemId: h.arx.itemId, name: h.alias, tone: 'warn', text: 'its Arx item could not be read, so it was left as it is' });
+        continue;
+      }
+      if (!h.arx.missing) this.arxMissing(h);
+      notes.push({ itemId: h.arx.itemId, name: h.alias, tone: 'warn', text: 'removed from Arx: the server is disabled in Sufox. Restore the item in Arx, or remove the server here' });
+    }
+    // Hosts that became verified: learn what they run (where sudo is), as registering does, before the sync
+    // reports them ready. A failed check shows on the host and can be repeated there.
+    await Promise.allSettled(probeAfter.map((id) => this.adminProbeHost(id)));
+  }
+
+  private arxLinkOf(item: ArxServerItem, prev: ArxLink | null): ArxLink {
+    return { itemId: item.id, host: item.host, port: item.port, username: item.username, environment: item.environment, missing: false, disabledBySync: prev?.disabledBySync ?? false };
+  }
+
+  /**
+   * Keys to pin for the item, or `null` when the owner has to compare a fingerprint: keys written in full
+   * in the item are pinned as they are; fingerprints alone are matched against what the server presents.
+   */
+  private async arxKeys(item: ArxServerItem, note: (tone: ArxSyncNote['tone'], text: string) => void): Promise<PinnedHostKey[] | null> {
+    if (!arxHasKeyInfo(item)) return null;
+    const full = arxFullKeys(item);
+    if (full.length > 0) return full;
+    const sig = `${item.host}:${item.port}:${item.hostKeyFingerprints.join(',')}`;
+    const last = this.arxAttempts.get(item.id);
+    if (last && last.sig === sig && this.now() - last.at < ARX_RETRY_MS) {
+      note('warn', 'the host key in Arx could not be matched yet; Sufox tries again in a few minutes');
+      return null;
+    }
+    this.arxAttempts.set(item.id, { sig, at: this.now() });
+    let scanned: PinnedHostKey[];
+    try {
+      scanned = await this.deps.executor.scanKeys(item.host, item.port);
+    } catch {
+      note('warn', 'the server did not answer, so its key could not be compared with the one in Arx');
+      return null;
+    }
+    const vouched = arxVouched(item, scanned);
+    if (vouched.length === 0) {
+      note('danger', 'the server presents a host key that differs from the one in Arx. Sufox does not connect to it. Check the key in Arx and on the server');
+      return null;
+    }
+    this.arxAttempts.delete(item.id);
+    return vouched;
+  }
+
+  private arxValid(item: ArxServerItem): string | null {
+    if (!/^(?!-)[A-Za-z0-9._:%-]{1,253}$/.test(item.host)) return 'the address in Arx is not a host name or IP address Sufox accepts';
+    if (!/^[A-Za-z_][A-Za-z0-9_.-]*\$?$/.test(item.username)) return 'the account name in Arx is not a valid user name';
+    return null;
+  }
+
+  private async arxCreate(item: ArxServerItem, taken: Set<string>, note: (tone: ArxSyncNote['tone'], text: string) => void): Promise<string | null> {
+    const invalid = this.arxValid(item);
+    if (invalid) {
+      note('danger', invalid);
+      return null;
+    }
+    const iso = this.iso();
+    const keys = await this.arxKeys(item, note);
+    const opts = this.settings.arxSync;
+    const environment = arxEnvironment(item.environment) ?? opts.environment;
+    if (item.environment && !arxEnvironment(item.environment)) note('warn', `the environment "${plainText(item.environment, 32)}" in Arx is not one Sufox knows; ${environment} is used`);
+    const h: HostRecord = {
+      id: crypto.randomUUID(),
+      alias: arxAlias(item, taken),
+      hostname: item.host,
+      port: item.port,
+      sshUser: item.username,
+      hostKeys: keys ?? [],
+      identityFiles: opts.identityFile ? [opts.identityFile] : [],
+      certificateFiles: [],
+      identityAgent: 'env',
+      environment,
+      mode: 'password',
+      enabled: true,
+      verifiedAt: keys ? iso : null,
+      credentialRef: item.hasPassword ? `arx:${arxLocator(item.id)}` : null,
+      credentialState: item.hasPassword ? 'untested' : 'none',
+      sudoPath: null,
+      probe: null,
+      execPolicy: 'approve',
+      allowInterpreters: false,
+      restrictedActions: null,
+      remote: null,
+      sourceAlias: null,
+      arx: this.arxLinkOf(item, null),
+      createdAt: iso,
+      updatedAt: iso,
+    };
+    if (keys) {
+      try {
+        await this.writeBinding(h);
+      } catch {
+        h.verifiedAt = null;
+        note('warn', "Sufox's own store is locked, so the server could not be verified; unlock it and sync again");
+      }
+    }
+    this.hosts.save(h);
+    this.audit.append({
+      type: 'host.registered',
+      hostId: h.id,
+      hostAlias: h.alias,
+      details: {
+        hostname: h.hostname,
+        port: h.port,
+        sshUser: h.sshUser,
+        fingerprint: h.verifiedAt ? identityFingerprint(h.hostKeys) : null,
+        environment: h.environment,
+        source: 'arx',
+        verified: h.verifiedAt !== null,
+        channel: 'arx-sync',
+      },
+    });
+    if (!h.verifiedAt) note('info', `added as ${h.alias}: compare its fingerprint to start using it`);
+    if (!item.hasPassword) note('info', `added as ${h.alias} without a sudo password: the item in Arx has none`);
+    return h.verifiedAt ? h.id : null;
+  }
+
+  /** A host added before (by hand or from the SSH config) that is this item: link it, change nothing else. */
+  private async arxAdopt(h: HostRecord, item: ArxServerItem, note: (tone: ArxSyncNote['tone'], text: string) => void): Promise<void> {
+    if (h.verifiedAt) {
+      try {
+        await this.checkBinding(h);
+      } catch {
+        note('warn', `${h.alias} has the same address but its settings changed outside Sufox; verify it again to link it to Arx`);
+        return;
+      }
+    }
+    const next: HostRecord = { ...h, arx: this.arxLinkOf(item, null), updatedAt: this.iso() };
+    // The password from Arx only where none is set and the account is the one the item is for.
+    const takePassword = h.mode === 'password' && h.credentialRef === null && h.sshUser === item.username && item.hasPassword;
+    if (takePassword) {
+      next.credentialRef = `arx:${arxLocator(item.id)}`;
+      next.credentialState = 'untested';
+    }
+    if (h.verifiedAt) await this.writeBinding(next);
+    this.hosts.save(next);
+    this.audit.append({ type: 'host.updated', hostId: h.id, hostAlias: h.alias, details: { arx: 'linked', password: takePassword, channel: 'arx-sync' } });
+    note('info', `linked to ${h.alias}, which was already in Sufox${takePassword ? '; its sudo password now comes from Arx' : ''}`);
+  }
+
+  /** Applies what changed in Arx since the last sync. Returns whether the host became verified. */
+  private async arxUpdate(h: HostRecord, item: ArxServerItem, note: (tone: ArxSyncNote['tone'], text: string) => void): Promise<boolean> {
+    const link = h.arx as ArxLink;
+    const next: HostRecord = { ...h, arx: this.arxLinkOf(item, link) };
+    const reasons: string[] = [];
+    let identity = false;
+    let verified = false;
+    if (link.missing) {
+      reasons.push('back in Arx');
+      if (link.disabledBySync && !h.enabled) next.enabled = true;
+      next.arx = { ...(next.arx as ArxLink), disabledBySync: false };
+    }
+    if (h.verifiedAt) {
+      try {
+        await this.checkBinding(h);
+      } catch {
+        note('danger', `${h.alias} changed outside Sufox; verify it again. Changes from Arx are not applied until then`);
+        if (reasons.length > 0) this.hosts.save({ ...next, updatedAt: this.iso() });
+        return false;
+      }
+    }
+    const env = arxEnvironment(item.environment);
+    if (item.environment !== link.environment && env && env !== h.environment) {
+      next.environment = env;
+      reasons.push(`environment ${env}`);
+      if (!this.settings.permissions[env]) this.permissions.revokeAll(this.iso(), 'host_id = ?', [h.id]);
+    }
+    const moved = item.host.toLowerCase() !== link.host.toLowerCase() || item.port !== link.port;
+    if (moved) {
+      if (h.hostname.toLowerCase() === link.host.toLowerCase() && h.port === link.port) {
+        const invalid = this.arxValid(item);
+        if (invalid) {
+          note('danger', invalid);
+          return false;
+        }
+        next.hostname = item.host;
+        next.port = item.port;
+        next.hostKeys = [];
+        next.verifiedAt = null;
+        next.probe = null;
+        next.sudoPath = null;
+        identity = true;
+        reasons.push(`address ${item.host}:${item.port}`);
+      } else {
+        note('warn', `the address changed in Arx, but ${h.alias} was pointed elsewhere in Sufox; left as it is`);
+      }
+    }
+    if (item.username !== link.username && h.sshUser === link.username) {
+      // The host still logs in as the account of the item (not as an account Sufox set up for itself).
+      if (!/^[A-Za-z_][A-Za-z0-9_.-]*\$?$/.test(item.username)) {
+        note('danger', 'the account name in Arx is not a valid user name');
+        return false;
+      }
+      next.sshUser = item.username;
+      if (next.credentialRef) next.credentialState = 'untested';
+      identity = true;
+      reasons.push(`account ${item.username}`);
+    }
+    if (!next.verifiedAt) {
+      // Unverified: the item may now carry the host key, or the address just changed.
+      const ref = next.credentialRef;
+      const ownPassword = ref === null || ref === `arx:${item.id}` || ref.startsWith(`arx:${item.id}/`);
+      const keys = ownPassword ? await this.arxKeys(item, note) : null;
+      if (keys) {
+        next.hostKeys = keys;
+        next.verifiedAt = this.iso();
+        identity = true;
+        verified = true;
+        reasons.push('verified with the host key from Arx');
+      } else if (!arxHasKeyInfo(item)) {
+        note('info', `${h.alias} waits for you to compare its fingerprint`);
+      } else if (!ownPassword) {
+        note('warn', `${h.alias} uses a password from elsewhere; verify it yourself`);
+      }
+    }
+    if (identity) {
+      if (next.verifiedAt) {
+        try {
+          await this.writeBinding(next);
+        } catch {
+          next.verifiedAt = null;
+          verified = false;
+          note('warn', "Sufox's own store is locked, so the server could not be verified; unlock it and sync again");
+        }
+      }
+      const why = moved ? 'the server moved in Arx' : 'the account changed in Arx';
+      for (const r of this.requests.where("host_id = ? AND status = 'pending_approval'", [h.id])) this.cancel(r, why);
+      this.permissions.revokeAll(this.iso(), 'host_id = ?', [h.id]);
+    }
+    if (canonicalJson(next) === canonicalJson(h)) return false;
+    next.updatedAt = this.iso();
+    this.hosts.save(next);
+    if (reasons.length > 0) {
+      this.audit.append({
+        type: verified ? 'host.verified' : 'host.updated',
+        hostId: h.id,
+        hostAlias: h.alias,
+        details: {
+          arx: reasons.join('; '),
+          hostname: next.hostname,
+          port: next.port,
+          sshUser: next.sshUser,
+          ...(verified ? { fingerprint: identityFingerprint(next.hostKeys) } : {}),
+          channel: 'arx-sync',
+        },
+      });
+      note('info', `${h.alias}: ${reasons.join('; ')}`);
+    }
+    if (moved && !next.verifiedAt) note('warn', `${h.alias} moved: compare the fingerprint of the new address to use it again`);
+    return verified;
+  }
+
+  /** The item is gone from Arx: the host stops being used, and stays for the owner to decide. */
+  private arxMissing(h: HostRecord): void {
+    const iso = this.iso();
+    const next: HostRecord = { ...h, enabled: false, arx: { ...(h.arx as ArxLink), missing: true, disabledBySync: h.enabled }, updatedAt: iso };
+    for (const r of this.requests.where("host_id = ? AND status = 'pending_approval'", [h.id])) this.cancel(r, 'the server was removed from Arx');
+    this.permissions.revokeAll(iso, 'host_id = ?', [h.id]);
+    this.hosts.save(next);
+    this.audit.append({ type: 'host.updated', hostId: h.id, hostAlias: h.alias, details: { arx: 'removed from Arx', enabled: false, channel: 'arx-sync' } });
+  }
+
+  async adminArxSync(): Promise<ArxSyncView> {
+    return this.syncArx('ui');
+  }
+
+  /** Lets the sync add a host for an item again after its host was removed. */
+  async adminArxRestore(itemId: string, ctx: AdminContext): Promise<ArxSyncView> {
+    this.arxSetIgnored(this.arxIgnored().filter((x) => x.itemId !== itemId));
+    this.audit.append({ type: 'settings.changed', details: { arxRestore: itemId, channel: ctx.channel } });
+    return this.syncArx('settings');
+  }
+
+  adminArxSyncSettings(patch: Partial<Settings['arxSync']>, ctx: AdminContext): Settings {
+    this.requireUnlocked();
+    const next = { ...this.settings.arxSync };
+    if (patch.enabled !== undefined) next.enabled = patch.enabled === true;
+    if (patch.environment !== undefined) {
+      if (!['development', 'staging', 'production', 'other'].includes(patch.environment)) throw new SufoxError('INVALID_REQUEST', 'invalid environment');
+      next.environment = patch.environment;
+    }
+    if (patch.identityFile !== undefined) {
+      const f = patch.identityFile?.trim() || null;
+      if (f !== null && (!f.startsWith('/') || /[\0\n\r]/.test(f))) throw new SufoxError('INVALID_REQUEST', 'the key file must be an absolute path');
+      next.identityFile = f;
+    }
+    this.settings = { ...this.settings, arxSync: next };
+    this.settingsStore.save(this.settings);
+    this.audit.append({ type: 'settings.changed', details: { arxSync: next, channel: ctx.channel } });
+    this.emit('state', this.status());
+    if (next.enabled) void this.syncArx('settings').catch(() => {});
+    return this.getSettings();
   }
 
   async adminLockVault(id: string, ctx: AdminContext): Promise<void> {
@@ -2068,7 +2500,7 @@ export class Broker {
     this.emit('state', this.status());
   }
 
-  adminUpdateSettings(patch: Partial<Omit<Settings, 'managedVault' | 'arx'>>, ctx: AdminContext): Settings {
+  adminUpdateSettings(patch: Partial<Omit<Settings, 'managedVault' | 'arx' | 'arxSync'>>, ctx: AdminContext): Settings {
     this.requireUnlocked();
     const next = { ...this.settings };
     if (patch.approvalTimeoutSec !== undefined) {

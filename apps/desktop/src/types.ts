@@ -108,6 +108,18 @@ export interface AdminHost {
   sourceAlias: string | null;
   bound: boolean | null;
   setUp: boolean | null;
+  arx: { itemId: string; missing: boolean } | null;
+}
+
+export interface ArxSyncView {
+  enabled: boolean;
+  ready: boolean;
+  running: boolean;
+  at: string | null;
+  error: string | null;
+  servers: number;
+  notes: { itemId: string; name: string; tone: 'info' | 'warn' | 'danger'; text: string }[];
+  ignored: { itemId: string; name: string }[];
 }
 
 export interface Inspection {
@@ -159,6 +171,7 @@ export interface Settings {
   notifications: boolean;
   fileVaultAutoLockMinutes: number;
   arx: { serverUrl: string; email: string } | null;
+  arxSync: { enabled: boolean; environment: Environment; identityFile: string | null };
 }
 
 export interface AppState {

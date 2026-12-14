@@ -111,6 +111,41 @@ describe.skipIf(!arxAvailable())('Arx vault provider', () => {
     await vault.lock();
   });
 
+  test('server items are listed for the sync with their host keys and without passwords', async () => {
+    const now = new Date().toISOString();
+    const key = 'AAAAC3NzaC1lZDI1NTE5AAAAIBih2zk7Ryp8x6gJCv9anSBaBajg0J/mJ/ur0FZT0hNC';
+    const base = { notes: '', favorite: false, folderId: null, createdAt: now, updatedAt: now, trashedAt: null, passwordHistory: [], type: 'server' };
+    const keyed = await account.putItem({
+      ...base,
+      name: 'sync keyed',
+      fields: [
+        { name: 'Host key', value: `ssh-ed25519 ${key} root@keyed`, hidden: false },
+        { name: 'environment', value: 'Prod', hidden: false },
+      ],
+      server: { host: 'keyed.example', port: 22, username: 'ops', password: 'keyed-sudo-pass', sshKeyId: null },
+    });
+    const binned = await account.putItem({ ...base, name: 'sync binned', fields: [], trashedAt: now, server: { host: 'binned.example', username: 'ops', password: 'p', sshKeyId: null } });
+    const vault = new ArxVault({ serverUrl: server.url, email });
+    await vault.login(master);
+    const list = await vault.serverItems();
+    expect(list.servers.find((s) => s.id === keyed)).toEqual({
+      id: keyed,
+      name: 'sync keyed',
+      host: 'keyed.example',
+      port: 22,
+      username: 'ops',
+      hasPassword: true,
+      hostKeys: [{ type: 'ssh-ed25519', key }],
+      hostKeyFingerprints: [],
+      environment: 'prod',
+    });
+    expect(list.trashed).toContain(binned);
+    expect(list.servers.some((s) => s.name === 'webdemo')).toBe(false);
+    expect(JSON.stringify(list)).not.toContain('keyed-sudo-pass');
+    await vault.lock();
+    await expect(vault.serverItems()).rejects.toMatchObject({ code: 'VAULT_LOCKED' });
+  });
+
   test('plain http to a remote server is refused', () => {
     expect(() => new ArxVault({ serverUrl: 'http://arx.example.com', email })).toThrow(SufoxError);
   });

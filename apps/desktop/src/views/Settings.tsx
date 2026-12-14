@@ -34,6 +34,47 @@ function VaultRow({ v, managed, children }: { v: VaultStatus; managed: boolean; 
   );
 }
 
+const ENVS: Environment[] = ['development', 'staging', 'production', 'other'];
+
+function ArxSync({ state, refresh }: { state: AppState; refresh: () => void }) {
+  const s = state.settings.arxSync;
+  const [keyFile, setKeyFile] = useState(s.identityFile ?? '');
+  const save = useAction(async (patch: Partial<Settings['arxSync']>) => {
+    await call('vaults.arxSyncSettings', { patch });
+    refresh();
+  });
+  return (
+    <div className="space-y-2 border-t border-line pt-3">
+      <Toggle
+        checked={s.enabled}
+        onChange={(v) => void save.run({ enabled: v })}
+        label="Keep servers in step with Arx"
+        hint="While Arx is unlocked, every server item there becomes a server here, with its sudo password linked. A new address or account in Arx is applied; a server removed from Arx is disabled. A server is used only after you compare its fingerprint, unless its Arx item has a “host key” field with the server's public key or fingerprint."
+      />
+      {s.enabled ? (
+        <div className="grid grid-cols-[1fr_2fr_auto] items-end gap-3">
+          <Field label="Environment of new servers" hint="When the item has no “environment” field.">
+            <Select value={s.environment} onChange={(e) => void save.run({ environment: e.target.value as Environment })}>
+              {ENVS.map((x) => (
+                <option key={x} value={x}>
+                  {x}
+                </option>
+              ))}
+            </Select>
+          </Field>
+          <Field label="Private key file to log in with" hint="An absolute path. Empty: your SSH agent and default keys.">
+            <Input value={keyFile} onChange={(e) => setKeyFile(e.target.value)} placeholder="/home/you/.ssh/id_ed25519" />
+          </Field>
+          <Button onClick={() => void save.run({ identityFile: keyFile.trim() || null })} busy={save.busy} disabled={(s.identityFile ?? '') === keyFile.trim()}>
+            Save
+          </Button>
+        </div>
+      ) : null}
+      <ErrorNote error={save.error} />
+    </div>
+  );
+}
+
 function Vaults({ state, refresh }: { state: AppState; refresh: () => void }) {
   const keychain = state.vaults.find((v) => v.id === 'keychain');
   const file = state.vaults.find((v) => v.id === 'file');
@@ -174,6 +215,7 @@ function Vaults({ state, refresh }: { state: AppState; refresh: () => void }) {
             </div>
           )}
           <ErrorNote error={arxConfigure.error ?? arxLogin.error} />
+          {arx.configured ? <ArxSync state={state} refresh={refresh} /> : null}
         </VaultRow>
       ) : null}
       <ErrorNote error={lock.error ?? setManaged.error} />
