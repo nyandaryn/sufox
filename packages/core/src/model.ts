@@ -15,6 +15,8 @@ export interface RemoteConfig {
 
 export interface HostRecord {
   id: string;
+  /** `ssh`: a server reached over SSH. `local`: this computer; commands run here, without SSH. */
+  kind: 'ssh' | 'local';
   alias: string;
   hostname: string;
   port: number;
@@ -62,6 +64,7 @@ export interface ArxLink {
 
 interface HostRow {
   id: string;
+  kind: string;
   alias: string;
   hostname: string;
   port: number;
@@ -90,6 +93,7 @@ interface HostRow {
 
 const hostFromRow = (r: HostRow): HostRecord => ({
   id: r.id,
+  kind: r.kind === 'local' ? 'local' : 'ssh',
   alias: r.alias,
   hostname: r.hostname,
   port: r.port,
@@ -138,8 +142,8 @@ export class HostStore {
       .query(
         `INSERT INTO hosts (id, alias, hostname, port, ssh_user, host_keys, identity_files, certificate_files, identity_agent,
            environment, mode, enabled, verified_at, credential_ref, credential_state, sudo_path, probe, exec_policy,
-           allow_interpreters, restricted_actions, remote, source_alias, arx, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           allow_interpreters, restricted_actions, remote, source_alias, arx, created_at, updated_at, kind)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET alias=excluded.alias, hostname=excluded.hostname, port=excluded.port,
            ssh_user=excluded.ssh_user, host_keys=excluded.host_keys, identity_files=excluded.identity_files,
            certificate_files=excluded.certificate_files, identity_agent=excluded.identity_agent,
@@ -148,7 +152,7 @@ export class HostStore {
            credential_state=excluded.credential_state, sudo_path=excluded.sudo_path, probe=excluded.probe,
            exec_policy=excluded.exec_policy, allow_interpreters=excluded.allow_interpreters,
            restricted_actions=excluded.restricted_actions, remote=excluded.remote,
-           source_alias=excluded.source_alias, arx=excluded.arx, updated_at=excluded.updated_at`,
+           source_alias=excluded.source_alias, arx=excluded.arx, updated_at=excluded.updated_at, kind=excluded.kind`,
       )
       .run(
         h.id,
@@ -176,6 +180,7 @@ export class HostStore {
         h.arx ? JSON.stringify(h.arx) : null,
         h.createdAt,
         h.updatedAt,
+        h.kind,
       );
   }
 

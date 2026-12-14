@@ -10,5 +10,6 @@
 | [0006](0006-data-model.md)            | Request state machine, storage and recovery                                 |
 | [0007](0007-restricted-and-remote.md) | Access without a password: Restricted mode and Sufox Remote                 |
 | [0008](0008-arx.md)                   | Arx as a credential source                                                  |
+| [0009](0009-this-computer.md)         | This computer as a host: sudo here without leaving the password around      |
 
 Each record states the decision, why, what was rejected, and what it costs.

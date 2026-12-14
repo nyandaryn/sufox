@@ -131,6 +131,10 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE hosts ADD COLUMN arx TEXT;
   `,
+  // 3: this computer as a host.
+  `
+  ALTER TABLE hosts ADD COLUMN kind TEXT NOT NULL DEFAULT 'ssh';
+  `,
 ];
 
 export function openDatabase(path: string): Database {

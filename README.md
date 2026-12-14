@@ -40,6 +40,9 @@ against and, as plainly, what it does not.
 - **Servers from Arx**: while Arx is unlocked, Sufox adds and updates servers from its server items by
   itself and links their sudo passwords. Keep the server's host key in the item (field `host key`) and
   nothing is left to do by hand; otherwise compare the fingerprint once.
+- **This computer too**: add it from "Add a server" → "This computer", store its sudo password, and
+  agents ask for sudo here the same way (`sufox sudo local -- dnf upgrade`). The password goes from Sufox
+  straight into sudo, and sudo keeps nothing cached for other programs ([ADR 0009](docs/adr/0009-this-computer.md)).
 - **Two modes without a password**: [Restricted](docs/adr/0007-restricted-and-remote.md) (the server
   allows only listed commands) and Sufox Remote (the server checks a signed, short-lived permit for each
   command). One button sets the server up: Sufox logs in once with your own access,

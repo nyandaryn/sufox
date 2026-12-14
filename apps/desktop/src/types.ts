@@ -87,6 +87,7 @@ export interface Probe {
 
 export interface AdminHost {
   id: string;
+  kind: 'ssh' | 'local';
   alias: string;
   hostname: string;
   port: number;

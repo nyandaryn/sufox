@@ -42,6 +42,7 @@ const ADMIN_METHODS: &[&str] = &[
     "hosts.discover",
     "hosts.inspect",
     "hosts.register",
+    "hosts.registerLocal",
     "hosts.reverify",
     "hosts.update",
     "hosts.delete",

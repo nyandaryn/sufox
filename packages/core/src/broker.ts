@@ -148,6 +148,7 @@ export interface AdminRequestView extends RequestView {
 
 export interface AdminHostView {
   id: string;
+  kind: 'ssh' | 'local';
   alias: string;
   hostname: string;
   port: number;
@@ -649,7 +650,7 @@ export class Broker {
     const h = this.hosts.byAlias(alias);
     if (!h) throw new SufoxError('HOST_NOT_FOUND', `no host named "${plainText(alias, 80)}" is registered in Sufox`);
     if (!h.enabled) throw new SufoxError('HOST_DISABLED', `host "${h.alias}" is disabled in Sufox`);
-    if (!h.verifiedAt || h.hostKeys.length === 0) {
+    if (!h.verifiedAt || (h.kind === 'ssh' && h.hostKeys.length === 0)) {
       throw new SufoxError('HOST_NOT_VERIFIED', `host "${h.alias}" has not been verified; the owner must verify it in the Sufox UI`);
     }
     if (kind !== 'exec') {
@@ -1247,7 +1248,17 @@ export class Broker {
 
   private bindingValue(h: HostRecord): string {
     // The Arx item is bound too: pointing a host at another item in the database must not let the sync move it.
-    return sha256Hex(canonicalJson({ identity: hostSnapshot(h), credentialRef: h.credentialRef, remote: h.remote, sudoPath: h.sudoPath, ...(h.arx ? { arxItem: h.arx.itemId } : {}) }));
+    // So is "this computer": turning a server into one in the database must not keep its binding.
+    return sha256Hex(
+      canonicalJson({
+        identity: hostSnapshot(h),
+        credentialRef: h.credentialRef,
+        remote: h.remote,
+        sudoPath: h.sudoPath,
+        ...(h.arx ? { arxItem: h.arx.itemId } : {}),
+        ...(h.kind === 'local' ? { local: true } : {}),
+      }),
+    );
   }
 
   /**
@@ -1624,6 +1635,7 @@ export class Broker {
   async adminHostView(h: HostRecord): Promise<AdminHostView> {
     return {
       id: h.id,
+      kind: h.kind,
       alias: h.alias,
       hostname: h.hostname,
       port: h.port,
@@ -1726,6 +1738,7 @@ export class Broker {
     const { fingerprint } = await import('@sufox/ssh');
     const h: HostRecord = {
       id: crypto.randomUUID(),
+      kind: 'ssh',
       alias: input.alias,
       hostname: input.hostname,
       port: input.port,
@@ -1768,6 +1781,64 @@ export class Broker {
     return this.adminHostView(this.hosts.byId(h.id) as HostRecord);
   }
 
+  /**
+   * Adds this computer as a host: commands run here, without SSH, and sudo gets the password the owner
+   * stores for it. There is nothing to verify (no network between Sufox and sudo), so it is usable at once;
+   * the probe says whether sudo here can be used safely. One per installation.
+   */
+  async adminRegisterLocal(input: { alias: string; environment: Environment }, ctx: AdminContext): Promise<AdminHostView> {
+    this.requireUnlocked();
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(input.alias)) throw new SufoxError('INVALID_REQUEST', 'invalid alias');
+    if (this.hosts.byAlias(input.alias)) throw new SufoxError('INVALID_REQUEST', `a host named "${input.alias}" already exists`);
+    const existing = this.hosts.list().find((h) => h.kind === 'local');
+    if (existing) throw new SufoxError('INVALID_REQUEST', `this computer is already added as "${existing.alias}"`);
+    const { hostname, userInfo } = await import('node:os');
+    const user = userInfo().username;
+    if (!/^[A-Za-z_][A-Za-z0-9_.-]*\$?$/.test(user)) throw new SufoxError('UNSUPPORTED_CONFIGURATION', 'the name of this user is not one Sufox can use');
+    const iso = this.iso();
+    const h: HostRecord = {
+      id: crypto.randomUUID(),
+      kind: 'local',
+      alias: input.alias,
+      hostname:
+        hostname()
+          .replace(/[^A-Za-z0-9._-]/g, '')
+          .slice(0, 253) || 'localhost',
+      port: 0,
+      sshUser: user,
+      hostKeys: [],
+      identityFiles: [],
+      certificateFiles: [],
+      identityAgent: 'none',
+      environment: input.environment,
+      mode: 'password',
+      enabled: true,
+      verifiedAt: iso,
+      credentialRef: null,
+      credentialState: 'none',
+      sudoPath: null,
+      probe: null,
+      execPolicy: 'approve',
+      allowInterpreters: false,
+      restrictedActions: null,
+      remote: null,
+      sourceAlias: null,
+      arx: null,
+      createdAt: iso,
+      updatedAt: iso,
+    };
+    await this.writeBinding(h);
+    this.hosts.save(h);
+    this.audit.append({ type: 'host.registered', hostId: h.id, hostAlias: h.alias, details: { local: true, user, environment: h.environment, channel: ctx.channel } });
+    this.emit('hosts', null);
+    try {
+      await this.adminProbeHost(h.id);
+    } catch {
+      // shown in the UI, can be repeated
+    }
+    return this.adminHostView(this.needHost(h.id));
+  }
+
   private needHost(id: string): HostRecord {
     const h = this.hosts.byId(id);
     if (!h) throw new SufoxError('HOST_NOT_FOUND', 'no such host');
@@ -1778,6 +1849,7 @@ export class Broker {
   async adminReverifyHost(id: string, input: Omit<RegisterHostInput, 'alias' | 'environment' | 'mode'>, ctx: AdminContext): Promise<AdminHostView> {
     this.requireUnlocked();
     const old = this.needHost(id);
+    if (old.kind === 'local') throw new SufoxError('INVALID_REQUEST', 'this computer has no address or host key to verify');
     this.validateHostInput({ ...input, alias: old.alias, environment: old.environment });
     const { fingerprint } = await import('@sufox/ssh');
     const iso = this.iso();
@@ -1829,7 +1901,10 @@ export class Broker {
     if (patch.enabled !== undefined) next.enabled = patch.enabled;
     if (patch.execPolicy !== undefined) next.execPolicy = patch.execPolicy;
     if (patch.allowInterpreters !== undefined) next.allowInterpreters = patch.allowInterpreters;
-    if (patch.mode !== undefined) next.mode = patch.mode;
+    if (patch.mode !== undefined) {
+      if (old.kind === 'local' && patch.mode !== 'password') throw new SufoxError('INVALID_REQUEST', 'this computer is used with its sudo password only');
+      next.mode = patch.mode;
+    }
     if (patch.restrictedActions !== undefined) {
       const actions = patch.restrictedActions;
       if (actions) {
@@ -2147,7 +2222,9 @@ export class Broker {
         }
         if (ignored.has(item.id)) continue;
         const ref = `arx:${item.id}`;
-        const same = hosts.find((h) => !h.arx && (h.credentialRef === ref || h.credentialRef?.startsWith(`${ref}/`) || (h.hostname.toLowerCase() === item.host.toLowerCase() && h.port === item.port)));
+        const same = hosts.find(
+          (h) => h.kind === 'ssh' && !h.arx && (h.credentialRef === ref || h.credentialRef?.startsWith(`${ref}/`) || (h.hostname.toLowerCase() === item.host.toLowerCase() && h.port === item.port)),
+        );
         if (same) await this.arxAdopt(same, item, note);
         else {
           const id = await this.arxCreate(item, new Set(hosts.map((h) => h.alias)), note);
@@ -2225,6 +2302,7 @@ export class Broker {
     if (item.environment && !arxEnvironment(item.environment)) note('warn', `the environment "${plainText(item.environment, 32)}" in Arx is not one Sufox knows; ${environment} is used`);
     const h: HostRecord = {
       id: crypto.randomUUID(),
+      kind: 'ssh',
       alias: arxAlias(item, taken),
       hostname: item.host,
       port: item.port,

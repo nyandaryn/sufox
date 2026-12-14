@@ -66,7 +66,7 @@ function ensureImage(distro: Distro): string {
 
 export const DEFAULT_SUDOERS = 'deploy ALL=(ALL:ALL) ALL';
 
-export async function startTarget(distro: Distro, opts: { shell?: string } = {}): Promise<TestTarget> {
+export async function startTarget(distro: Distro, opts: { shell?: string; mounts?: string[] } = {}): Promise<TestTarget> {
   const image = ensureImage(distro);
   const dir = mkdtempSync(join(tmpdir(), 'sufox-test-'));
   const keyFile = join(dir, 'id');
@@ -80,7 +80,8 @@ export async function startTarget(distro: Distro, opts: { shell?: string } = {})
   const name = `sufox-test-${distro}-${crypto.randomUUID().slice(0, 8)}`;
   const env = ['-e', `TARGET_PASSWORD=${password}`, '-e', `TARGET_AUTHKEY=${readFileSync(`${keyFile}.pub`, 'utf8').trim()}`];
   if (opts.shell) env.push('-e', `TARGET_SHELL=${opts.shell}`);
-  const run = sh(['podman', 'run', '-d', '--rm', '--name', name, '-p', '127.0.0.1::22', ...env, image]);
+  const mounts = (opts.mounts ?? []).flatMap((m) => ['-v', m]);
+  const run = sh(['podman', 'run', '-d', '--rm', '--name', name, '-p', '127.0.0.1::22', '--security-opt', 'label=disable', ...mounts, ...env, image]);
   if (run.code !== 0) throw new Error(`podman run failed: ${run.err}`);
   const portOut = sh(['podman', 'port', name, '22/tcp']).out.trim();
   const port = Number(portOut.split(':').pop());

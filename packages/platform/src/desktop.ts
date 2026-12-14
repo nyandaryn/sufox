@@ -111,7 +111,7 @@ ExecStart=${[exe, ...args].map(quote).join(' ')}
 Restart=on-failure
 RestartSec=2
 # Nothing here is a boundary against other processes of the same user; see docs/security.md.
-NoNewPrivileges=yes
+# No NoNewPrivileges: sudo on this computer (a host of kind "local") is setuid and needs it off.
 LockPersonality=yes
 RestrictSUIDSGID=yes
 UMask=0077

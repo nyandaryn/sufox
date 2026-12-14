@@ -48,10 +48,50 @@ function KeyTable({ keys }: { keys: Inspection['keys'] }) {
   );
 }
 
+function AddLocal({ onClose, onAdded }: { onClose: () => void; onAdded: () => void }) {
+  const [name, setName] = useState('local');
+  const [env, setEnv] = useState<Environment>('development');
+  const add = useAction(async () => {
+    await call('hosts.registerLocal', { alias: name, environment: env });
+    onAdded();
+    onClose();
+  });
+  return (
+    <div className="space-y-3">
+      <Note>
+        Agents can then ask for sudo on this computer, as on a server: you approve each command here, and Sufox gives sudo the password you store for this computer. The agent never sees it. Commands
+        run as you, without SSH.
+      </Note>
+      <div className="grid grid-cols-2 gap-3">
+        <Field label="Name in Sufox" hint="Agents refer to this computer by this name.">
+          <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="local" />
+        </Field>
+        <Field label="Environment" hint="Production asks you to type the name for risky commands.">
+          <Select value={env} onChange={(e) => setEnv(e.target.value as Environment)}>
+            {ENVS.map((x) => (
+              <option key={x} value={x}>
+                {x}
+              </option>
+            ))}
+          </Select>
+        </Field>
+      </div>
+      <p className="text-xs text-muted">After adding it, enter the sudo password of this computer (or link it to an Arx item) and press “Test”.</p>
+      <ErrorNote error={add.error} />
+      <div className="flex justify-end gap-2">
+        <Button onClick={onClose}>Cancel</Button>
+        <Button variant="primary" busy={add.busy} disabled={!/^[a-z0-9][a-z0-9._-]*$/i.test(name)} onClick={() => void add.run()}>
+          Add this computer
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 function AddServer({ onClose, onAdded, reverify }: { onClose: () => void; onAdded: () => void; reverify?: AdminHost }) {
   const [aliases, setAliases] = useState<{ alias: string; registered: boolean }[]>([]);
   const [notes, setNotes] = useState<{ kind: string; file: string; line: number; text: string }[]>([]);
-  const [source, setSource] = useState<'config' | 'manual'>(reverify && !reverify.sourceAlias ? 'manual' : 'config');
+  const [source, setSource] = useState<'config' | 'manual' | 'local'>(reverify && !reverify.sourceAlias ? 'manual' : 'config');
   const [alias, setAlias] = useState(reverify?.sourceAlias ?? '');
   const [name, setName] = useState(reverify?.alias ?? '');
   const [hostname, setHostname] = useState(reverify?.hostname ?? '');
@@ -117,10 +157,15 @@ function AddServer({ onClose, onAdded, reverify }: { onClose: () => void; onAdde
             <Button variant={source === 'manual' ? 'primary' : 'secondary'} onClick={() => setSource('manual')}>
               Enter by hand
             </Button>
+            <Button variant={source === 'local' ? 'primary' : 'secondary'} onClick={() => setSource('local')}>
+              This computer
+            </Button>
           </div>
         ) : null}
 
-        {source === 'config' ? (
+        {source === 'local' ? <AddLocal onClose={onClose} onAdded={onAdded} /> : null}
+
+        {source === 'local' ? null : source === 'config' ? (
           <div className="grid grid-cols-[1fr_auto] items-end gap-3">
             <Field label="Host from ~/.ssh/config" hint="Sufox reads the settings once and stores its own copy. Later changes to the file do not change where Sufox connects.">
               <Select value={alias} onChange={(e) => setAlias(e.target.value)} disabled={!!reverify}>
@@ -252,13 +297,17 @@ function AddServer({ onClose, onAdded, reverify }: { onClose: () => void; onAdde
           </div>
         ) : null}
 
-        <ErrorNote error={save.error} />
-        <div className="flex justify-end gap-2">
-          <Button onClick={onClose}>Cancel</Button>
-          <Button variant="primary" busy={save.busy} disabled={!ready || !confirmed} onClick={() => void save.run()}>
-            {reverify ? 'Pin these keys' : 'Add server'}
-          </Button>
-        </div>
+        {source === 'local' ? null : (
+          <>
+            <ErrorNote error={save.error} />
+            <div className="flex justify-end gap-2">
+              <Button onClick={onClose}>Cancel</Button>
+              <Button variant="primary" busy={save.busy} disabled={!ready || !confirmed} onClick={() => void save.run()}>
+                {reverify ? 'Pin these keys' : 'Add server'}
+              </Button>
+            </div>
+          </>
+        )}
       </div>
     </Modal>
   );
@@ -697,9 +746,8 @@ function HostCard({ h, state, onChange }: { h: AdminHost; state: AppState; onCha
             Arx
           </Badge>
         ) : null}
-        <span className="selectable min-w-0 flex-1 truncate font-mono text-xs text-muted">
-          {h.sshUser}@{h.hostname}:{h.port}
-        </span>
+        {h.kind === 'local' ? <Badge tone="accent">this computer</Badge> : null}
+        <span className="selectable min-w-0 flex-1 truncate font-mono text-xs text-muted">{h.kind === 'local' ? `${h.sshUser}@${h.hostname}` : `${h.sshUser}@${h.hostname}:${h.port}`}</span>
         <Badge tone={r.tone}>{r.text}</Badge>
         <span className="text-muted">{open ? '▾' : '▸'}</span>
       </button>
@@ -707,7 +755,7 @@ function HostCard({ h, state, onChange }: { h: AdminHost; state: AppState; onCha
       {open ? (
         <div className="space-y-5 border-t border-line px-5 py-4">
           {h.arx?.missing ? <Note tone="warn">This server was removed from Arx, so Sufox disabled it. Restore the item in Arx to use it again, or remove the server here.</Note> : null}
-          {!h.verifiedAt && h.bound !== false ? (
+          {!h.verifiedAt && h.bound !== false && h.kind === 'ssh' ? (
             <Note tone="warn">
               {h.arx ? 'Added from Arx. ' : ''}Sufox does not connect to this server until you compare its host key fingerprint with a source you trust.
               <div className="mt-2">
@@ -727,22 +775,26 @@ function HostCard({ h, state, onChange }: { h: AdminHost; state: AppState; onCha
           ) : null}
 
           <section>
-            <h3 className="mb-2 text-sm font-semibold">Identity</h3>
-            <div className="selectable space-y-1 text-xs">
-              {h.hostKeys.map((k) => (
-                <p key={k.fingerprint} className="font-mono">
-                  <span className="text-muted">{k.type}</span> {k.fingerprint}
+            <h3 className="mb-2 text-sm font-semibold">{h.kind === 'local' ? 'This computer' : 'Identity'}</h3>
+            {h.kind === 'local' ? (
+              <p className="text-xs text-muted">Commands run here as {h.sshUser}, without SSH. sudo gets the password straight from Sufox; no other program of yours sees it.</p>
+            ) : (
+              <div className="selectable space-y-1 text-xs">
+                {h.hostKeys.map((k) => (
+                  <p key={k.fingerprint} className="font-mono">
+                    <span className="text-muted">{k.type}</span> {k.fingerprint}
+                  </p>
+                ))}
+                <p className="text-muted">
+                  Verified {h.verifiedAt ? new Date(h.verifiedAt).toLocaleString() : 'never'} · SSH keys: {h.identityFiles.length > 0 ? h.identityFiles.join(', ') : 'from your SSH agent'}
+                  {h.sourceAlias ? ` · imported from “${h.sourceAlias}”` : ''}
                 </p>
-              ))}
-              <p className="text-muted">
-                Verified {h.verifiedAt ? new Date(h.verifiedAt).toLocaleString() : 'never'} · SSH keys: {h.identityFiles.length > 0 ? h.identityFiles.join(', ') : 'from your SSH agent'}
-                {h.sourceAlias ? ` · imported from “${h.sourceAlias}”` : ''}
-              </p>
-            </div>
+              </div>
+            )}
             <div className="mt-2 flex gap-2">
-              <Button onClick={() => setReverify(true)}>Verify again</Button>
+              {h.kind === 'ssh' ? <Button onClick={() => setReverify(true)}>Verify again</Button> : null}
               <Button onClick={() => void probe.run()} busy={probe.busy}>
-                Check the server
+                {h.kind === 'local' ? 'Check sudo here' : 'Check the server'}
               </Button>
             </div>
             <ErrorNote error={probe.error} />
@@ -766,10 +818,12 @@ function HostCard({ h, state, onChange }: { h: AdminHost; state: AppState; onCha
             ) : null}
           </section>
 
-          <section>
-            <h3 className="mb-2 text-sm font-semibold">How Sufox gets root</h3>
-            <ModePanel h={h} onChange={onChange} />
-          </section>
+          {h.kind === 'ssh' ? (
+            <section>
+              <h3 className="mb-2 text-sm font-semibold">How Sufox gets root</h3>
+              <ModePanel h={h} onChange={onChange} />
+            </section>
+          ) : null}
 
           {h.mode === 'password' ? (
             <section>

@@ -33,6 +33,8 @@ function Who({ r }: { r: AdminRequest }) {
 
 function HostLine({ r }: { r: AdminRequest }) {
   const h = r.hostDetail;
+  // Port 0 is never a server: it is this computer, where commands run without SSH.
+  const local = h.port === 0;
   // The broker lists every pinned key; ed25519 first when there is one.
   const keys = h.hostKeyFingerprint.split(', ').sort((a, b) => Number(b.startsWith('ssh-ed25519')) - Number(a.startsWith('ssh-ed25519')));
   return (
@@ -40,13 +42,14 @@ function HostLine({ r }: { r: AdminRequest }) {
       <span className="text-lg font-semibold tracking-tight">{h.alias}</span>
       <EnvBadge env={h.environment} />
       {h.mode !== 'password' ? <Badge>{h.mode === 'restricted' ? 'restricted mode' : 'sufox remote'}</Badge> : null}
-      <span className="selectable font-mono text-xs text-muted">
-        {h.sshUser}@{h.hostname}:{h.port}
-      </span>
-      <span className="selectable basis-full font-mono text-[11px] text-muted" title="Host key pinned when you verified this server. Sufox connects only to a server that proves it.">
-        {keys[0]}
-        {keys.length > 1 ? ` (+${keys.length - 1} more pinned)` : ''}
-      </span>
+      {local ? <Badge tone="accent">this computer</Badge> : null}
+      <span className="selectable font-mono text-xs text-muted">{local ? `${h.sshUser}@${h.hostname}` : `${h.sshUser}@${h.hostname}:${h.port}`}</span>
+      {local ? null : (
+        <span className="selectable basis-full font-mono text-[11px] text-muted" title="Host key pinned when you verified this server. Sufox connects only to a server that proves it.">
+          {keys[0]}
+          {keys.length > 1 ? ` (+${keys.length - 1} more pinned)` : ''}
+        </span>
+      )}
     </div>
   );
 }

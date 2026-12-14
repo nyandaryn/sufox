@@ -1,6 +1,7 @@
 /** `sufox doctor`: what works here, what does not, and what that means for security. No secrets involved. */
 import { readFileSync, statSync } from 'node:fs';
 import type { Broker } from '@sufox/core';
+import { noNewPrivileges } from '@sufox/executor';
 import { autostartState, findUiBinary, isRootOwnedExecutable, type OsAuth, type SufoxPaths, systemBinary } from '@sufox/platform';
 import { VERSION } from '@sufox/shared';
 
@@ -106,6 +107,18 @@ export async function runDoctor(d: DoctorDeps): Promise<DoctorReport> {
     'Autostart',
     auto.installed ? `systemd user unit installed${auto.active ? ' and active' : ''}` : 'not installed (`sufox init` installs a systemd user unit)',
   );
+
+  if (d.broker.hosts.list().some((h) => h.kind === 'local')) {
+    const nnp = noNewPrivileges();
+    add(
+      'local',
+      nnp ? 'fail' : 'ok',
+      'This computer',
+      nnp
+        ? 'the broker runs with "no new privileges", so sudo here cannot work. Run `sufox init` again (it rewrites the service) and restart the broker'
+        : 'sudo can be used from the broker; each call asks for the password and leaves nothing cached',
+    );
+  }
 
   add(
     'agent',

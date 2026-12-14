@@ -147,7 +147,7 @@ class Capture {
   }
 }
 
-const FILE_ERRORS: Record<string, [code: 'FILE_CHANGED' | 'UNSUPPORTED_CONFIGURATION' | 'INVALID_REQUEST', msg: string]> = {
+export const FILE_ERRORS: Record<string, [code: 'FILE_CHANGED' | 'UNSUPPORTED_CONFIGURATION' | 'INVALID_REQUEST', msg: string]> = {
   CHANGED: ['FILE_CHANGED', 'the file changed after it was reviewed; nothing was written'],
   EXISTS: ['FILE_CHANGED', 'the file exists although it was approved as a new file; nothing was written'],
   NOTREGULAR: ['INVALID_REQUEST', 'the path is a symlink or not a regular file; nothing was written'],

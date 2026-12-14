@@ -82,6 +82,14 @@ account that already has someone's keys. If you prefer, the same card shows the 
 In Restricted and Remote modes the limits are enforced by the server, so they hold even if your computer
 is compromised. Password mode is the easiest start and the weakest.
 
+## The sudo password of this computer
+
+You can add the computer Sufox runs on as a host and store its sudo password. Here the agent runs next to
+Sufox, as you, so Sufox handles this password more strictly than a server's: it writes it straight into
+`sudo` (no shell or helper program of yours ever holds it), and every call uses `sudo -k`, so sudo keeps
+no authorisation in its cache that another program of yours could use, during the command or after it.
+What remains: the password is in the store you chose (see below), and whatever you approve runs as root.
+
 ## Choosing where passwords live
 
 | Store                | Protects against                                                                   | Does not protect against                                        |

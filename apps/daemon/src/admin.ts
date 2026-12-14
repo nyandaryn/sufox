@@ -68,6 +68,7 @@ const S = {
   inspect: z.object({ alias: HostAlias.optional(), hostname: z.string().max(253).optional(), port: z.number().int().min(1).max(65535).optional(), allowMatchExec: z.boolean().optional() }),
   register: z.object({ alias: HostAlias, environment: Env, mode: z.enum(['password', 'restricted', 'remote']).optional(), sourceAlias: HostAlias.nullable().optional(), ...Endpoint }),
   reverify: z.object({ id: Id, ...Endpoint }),
+  registerLocal: z.object({ alias: HostAlias, environment: Env }),
   update: z.object({
     id: Id,
     patch: z
@@ -200,6 +201,7 @@ export function adminHandler(deps: AdminDeps) {
         ctx(conn),
       );
     },
+    'hosts.registerLocal': (conn, p) => broker.adminRegisterLocal(parse(S.registerLocal, p), ctx(conn)),
     'hosts.reverify': (conn, p) => {
       const { id, ...rest } = parse(S.reverify, p);
       return broker.adminReverifyHost(
