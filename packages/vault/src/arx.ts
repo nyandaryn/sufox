@@ -1,0 +1,450 @@
+/**
+ * Arx as a source of credentials (spec §5.2, V1.3).
+ *
+ * Arx is a zero-knowledge password manager: its server stores ciphertext only. Sufox acts as one more
+ * Arx client of type `cli`, read-only. The user signs in with the master password in the trusted UI; the
+ * broker keeps the session token and the vault key in memory, fetches the encrypted items and decrypts
+ * the one a host is linked to at the moment a request has been approved. Nothing is written to Arx and
+ * nothing from Arx is written to disk. Locking signs the session out and drops the key.
+ *
+ * Protocol and key hierarchy follow Arx's docs/API.md and docs/CRYPTO.md:
+ *   masterKey = Argon2id(NFC(password), salt, kdf)
+ *   authKey   = HKDF-SHA256(masterKey, info "arx/v1/auth")  -> sent to the server
+ *   wrapKey   = HKDF-SHA256(masterKey, info "arx/v1/wrap")  -> unwraps the user key (AAD "arx/v1/user-key")
+ *   item      = AES-256-GCM(userKey, AAD "arx/v1/item/<userId>/<itemId>")
+ */
+import { argon2, hkdfSync } from 'node:crypto';
+import { hostname } from 'node:os';
+import { SufoxError, type VaultStatusView } from '@sufox/shared';
+import type { VaultProvider } from './provider.ts';
+
+export interface ArxConfig {
+  serverUrl: string;
+  email: string;
+}
+
+export interface ArxItemSummary {
+  id: string;
+  type: string;
+  name: string;
+  username: string;
+  uris: string[];
+  hasPassword: boolean;
+  /** Names of custom fields that hold a value; a host may be linked to one instead of the password. */
+  fields: string[];
+}
+
+interface Kdf {
+  type: 'argon2id';
+  iterations: number;
+  memoryKiB: number;
+  parallelism: number;
+}
+
+/** The weakest KDF Arx clients accept; a server asking for less is trying to make the auth key cheap. */
+const MIN_KDF = { iterations: 2, memoryKiB: 32 * 1024, parallelism: 1 };
+
+interface ItemRecord {
+  id: string;
+  revision: number;
+  data: string | null;
+}
+
+interface Session {
+  token: string;
+  userId: string;
+  userKey: CryptoKey;
+  cursor: number;
+  items: Map<string, ItemRecord>;
+  nodes: string[];
+  baseUrl: string;
+}
+
+const b64urlToBytes = (text: string): Uint8Array<ArrayBuffer> => {
+  if (!/^[A-Za-z0-9_-]*$/.test(text)) throw new Error('invalid base64url');
+  return new Uint8Array(Buffer.from(text, 'base64url'));
+};
+
+const bytesToB64url = (bytes: Uint8Array): string => Buffer.from(bytes).toString('base64url');
+
+async function aesKey(raw: Uint8Array): Promise<CryptoKey> {
+  // Not extractable: the key can be used by this process but not read back out of WebCrypto.
+  return crypto.subtle.importKey('raw', new Uint8Array(raw), { name: 'AES-GCM' }, false, ['decrypt']);
+}
+
+async function decryptEncString(key: CryptoKey, enc: string, aad: string): Promise<Uint8Array> {
+  const parts = enc.split('.');
+  if (parts.length !== 3 || parts[0] !== '1') throw new Error('unsupported EncString');
+  const iv = b64urlToBytes(parts[1] as string);
+  const ct = b64urlToBytes(parts[2] as string);
+  if (iv.length !== 12) throw new Error('malformed EncString');
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(aad) }, key, ct);
+  return new Uint8Array(pt);
+}
+
+export async function arxMasterKey(password: string, salt: Uint8Array, kdf: Kdf): Promise<Buffer> {
+  if (
+    kdf.type !== 'argon2id' ||
+    !(kdf.iterations >= MIN_KDF.iterations) ||
+    !(kdf.memoryKiB >= MIN_KDF.memoryKiB) ||
+    !(kdf.parallelism >= MIN_KDF.parallelism) ||
+    kdf.iterations > 100 ||
+    kdf.memoryKiB > 1024 * 1024 ||
+    kdf.parallelism > 16
+  ) {
+    throw new SufoxError('VAULT_UNAVAILABLE', 'the Arx server asked for key derivation parameters outside the accepted range');
+  }
+  const message = Buffer.from(password.normalize('NFC'), 'utf8');
+  return new Promise((resolve, reject) => {
+    argon2('argon2id', { message, nonce: salt, parallelism: kdf.parallelism, tagLength: 32, memory: kdf.memoryKiB, passes: kdf.iterations }, (err, key) => {
+      message.fill(0);
+      if (err) reject(err);
+      else resolve(Buffer.from(key));
+    });
+  });
+}
+
+export function arxHkdf(masterKey: Uint8Array, info: 'arx/v1/auth' | 'arx/v1/wrap'): Buffer {
+  return Buffer.from(hkdfSync('sha256', masterKey, new Uint8Array(0), Buffer.from(info, 'utf8'), 32));
+}
+
+function normalizeServerUrl(raw: string): string {
+  let url: URL;
+  try {
+    url = new URL(raw.trim());
+  } catch {
+    throw new SufoxError('INVALID_REQUEST', 'the Arx server address is not a URL');
+  }
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && local)) {
+    throw new SufoxError('INVALID_REQUEST', 'the Arx server must be reached over https');
+  }
+  if (url.username || url.password) throw new SufoxError('INVALID_REQUEST', 'the Arx server address must not contain credentials');
+  return url.origin + url.pathname.replace(/\/+$/, '');
+}
+
+class ArxHttpError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+  ) {
+    super(code);
+  }
+}
+
+class ArxNetworkError extends Error {}
+
+export class ArxVault implements VaultProvider {
+  readonly id = 'arx';
+  private config: ArxConfig | null;
+  private session: Session | null = null;
+  private readonly fetchFn: typeof fetch;
+
+  constructor(config: ArxConfig | null = null, fetchFn: typeof fetch = globalThis.fetch.bind(globalThis)) {
+    this.config = config ? { serverUrl: normalizeServerUrl(config.serverUrl), email: config.email.trim().toLowerCase() } : null;
+    this.fetchFn = fetchFn;
+  }
+
+  getConfig(): ArxConfig | null {
+    return this.config ? { ...this.config } : null;
+  }
+
+  /** Changing the account always ends the current session. */
+  async configure(config: ArxConfig | null): Promise<void> {
+    await this.lock();
+    this.config = config ? { serverUrl: normalizeServerUrl(config.serverUrl), email: config.email.trim().toLowerCase() } : null;
+  }
+
+  async status(): Promise<VaultStatusView> {
+    return {
+      id: this.id,
+      label: 'Arx',
+      available: true,
+      locked: this.session === null,
+      configured: this.config !== null,
+      detail: this.config ? `${this.config.email} @ ${this.config.serverUrl}` : 'not connected',
+      protection: 'Secrets stay in your Arx vault, encrypted with your master password. Sufox holds the vault key in memory only while unlocked.',
+    };
+  }
+
+  private async http<T>(baseUrl: string, method: string, path: string, body?: unknown, token?: string): Promise<T> {
+    const headers: Record<string, string> = { accept: 'application/json' };
+    if (body !== undefined) headers['content-type'] = 'application/json';
+    if (token) headers.authorization = `Bearer ${token}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15_000);
+    let res: Response;
+    let text: string;
+    try {
+      res = await this.fetchFn(`${baseUrl}${path}`, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        redirect: 'error',
+        signal: controller.signal,
+      });
+      text = await res.text();
+    } catch {
+      throw new ArxNetworkError('unreachable');
+    } finally {
+      clearTimeout(timer);
+    }
+    let json: unknown = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = null;
+    }
+    if (!res.ok) {
+      const code = typeof (json as { error?: unknown })?.error === 'string' ? (json as { error: string }).error : `http_${res.status}`;
+      throw new ArxHttpError(res.status, code);
+    }
+    if (json === null || typeof json !== 'object') throw new ArxHttpError(res.status, 'bad_response');
+    return json as T;
+  }
+
+  private mapError(e: unknown): SufoxError {
+    if (e instanceof SufoxError) return e;
+    if (e instanceof ArxNetworkError) return new SufoxError('VAULT_UNAVAILABLE', 'the Arx server is unreachable');
+    if (e instanceof ArxHttpError) {
+      switch (e.code) {
+        case 'invalid_credentials':
+          return new SufoxError('AUTH_FAILED', 'wrong Arx e-mail or master password');
+        case 'two_factor_required':
+          return new SufoxError('AUTH_FAILED', 'Arx asks for a two-factor code', { twoFactorRequired: true });
+        case 'invalid_two_factor':
+          return new SufoxError('AUTH_FAILED', 'wrong or already used two-factor code', { twoFactorRequired: true });
+        case 'rate_limited':
+          return new SufoxError('RATE_LIMITED', 'Arx is rate-limiting sign-in attempts; try again later');
+        case 'unauthorized':
+          return new SufoxError('VAULT_LOCKED', 'the Arx session has ended; sign in again in the Sufox UI');
+        default:
+          return new SufoxError('VAULT_UNAVAILABLE', 'the Arx server returned an error');
+      }
+    }
+    return new SufoxError('VAULT_UNAVAILABLE', 'Arx is unavailable');
+  }
+
+  /** Signs in. The master password is used to derive keys and is not kept. */
+  async login(masterPassword: string, totp?: string): Promise<void> {
+    if (!this.config) throw new SufoxError('INVALID_REQUEST', 'Arx is not configured');
+    const { serverUrl, email } = this.config;
+    await this.lock();
+    let masterKey: Buffer | null = null;
+    let wrapRaw: Buffer | null = null;
+    let userRaw: Uint8Array | null = null;
+    try {
+      const pre = await this.http<{ kdf: Kdf; salt: string }>(serverUrl, 'POST', '/api/auth/prelogin', { email });
+      masterKey = await arxMasterKey(masterPassword, b64urlToBytes(pre.salt), pre.kdf);
+      const authKey = bytesToB64url(arxHkdf(masterKey, 'arx/v1/auth'));
+      wrapRaw = arxHkdf(masterKey, 'arx/v1/wrap');
+      const body: Record<string, unknown> = {
+        email,
+        authKey,
+        device: { name: `Sufox · ${hostname()}`.slice(0, 60), type: 'cli' },
+      };
+      if (totp) body.totp = totp;
+      const res = await this.http<{ token: string; account: { id: string; protectedUserKey: string } }>(serverUrl, 'POST', '/api/auth/login', body);
+      if (typeof res.token !== 'string' || typeof res.account?.id !== 'string') {
+        throw new SufoxError('VAULT_UNAVAILABLE', 'unexpected answer from the Arx server');
+      }
+      const wrapKey = await aesKey(wrapRaw);
+      try {
+        userRaw = await decryptEncString(wrapKey, res.account.protectedUserKey, 'arx/v1/user-key');
+      } catch {
+        throw new SufoxError('AUTH_FAILED', 'the Arx vault key could not be unwrapped with this master password');
+      }
+      this.session = {
+        token: res.token,
+        userId: res.account.id,
+        userKey: await aesKey(userRaw),
+        cursor: 0,
+        items: new Map(),
+        nodes: [],
+        baseUrl: serverUrl,
+      };
+    } catch (e) {
+      throw this.mapError(e);
+    } finally {
+      masterKey?.fill(0);
+      wrapRaw?.fill(0);
+      userRaw?.fill(0);
+    }
+    await this.sync();
+  }
+
+  private need(): Session {
+    if (!this.session) throw new SufoxError('VAULT_LOCKED', 'Arx is locked; sign in in the Sufox UI');
+    return this.session;
+  }
+
+  private applySync(s: Session, res: { revision: number; full: boolean; items: ItemRecord[]; nodes?: string[] }): void {
+    if (res.full) s.items.clear();
+    for (const item of res.items ?? []) {
+      if (typeof item?.id !== 'string') continue;
+      if (item.data === null) s.items.delete(item.id);
+      else if (typeof item.data === 'string') s.items.set(item.id, { id: item.id, revision: item.revision, data: item.data });
+    }
+    if (typeof res.revision === 'number') s.cursor = res.revision;
+    if (Array.isArray(res.nodes)) s.nodes = res.nodes.filter((n) => typeof n === 'string' && n.startsWith('https://'));
+  }
+
+  /**
+   * Fetches changes since the last sync. If the node is unreachable, tries the other cluster nodes the
+   * server announced (https only); a new node starts from a full sync, as Arx clients do.
+   */
+  async sync(): Promise<void> {
+    const s = this.need();
+    type SyncRes = { revision: number; full: boolean; items: ItemRecord[]; nodes?: string[] };
+    try {
+      this.applySync(s, await this.http<SyncRes>(s.baseUrl, 'GET', `/api/sync?since=${s.cursor}`, undefined, s.token));
+      return;
+    } catch (e) {
+      if (e instanceof ArxHttpError && e.code === 'unauthorized') {
+        await this.dropSession();
+        throw this.mapError(e);
+      }
+      if (!(e instanceof ArxNetworkError)) throw this.mapError(e);
+      for (const node of s.nodes) {
+        if (node === s.baseUrl) continue;
+        try {
+          const res = await this.http<SyncRes>(node, 'GET', '/api/sync?since=0', undefined, s.token);
+          s.baseUrl = node;
+          this.applySync(s, res);
+          return;
+        } catch {
+          // try the next node
+        }
+      }
+      throw this.mapError(e);
+    }
+  }
+
+  private async decryptItem(s: Session, record: ItemRecord): Promise<Record<string, unknown> | null> {
+    if (!record.data) return null;
+    try {
+      const bytes = await decryptEncString(s.userKey, record.data, `arx/v1/item/${s.userId}/${record.id}`);
+      try {
+        const value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as unknown;
+        return value && typeof value === 'object' ? (value as Record<string, unknown>) : null;
+      } finally {
+        bytes.fill(0);
+      }
+    } catch {
+      // Wrong key (vault re-keyed elsewhere) or a record moved by the server: treated as unreadable.
+      return null;
+    }
+  }
+
+  private summarize(id: string, item: Record<string, unknown>): ArxItemSummary | null {
+    const type = typeof item.type === 'string' ? item.type : '';
+    if (type !== 'login' && type !== 'note' && type !== 'ssh') return null;
+    if (typeof item.trashedAt === 'string') return null;
+    const login = (item.login ?? {}) as Record<string, unknown>;
+    const uris = Array.isArray(login.uris) ? login.uris.map((u) => (typeof (u as { uri?: unknown })?.uri === 'string' ? (u as { uri: string }).uri : '')).filter(Boolean) : [];
+    const fields = Array.isArray(item.fields)
+      ? item.fields
+          .filter((f) => typeof (f as { name?: unknown })?.name === 'string' && typeof (f as { value?: unknown })?.value === 'string' && (f as { value: string }).value !== '')
+          .map((f) => (f as { name: string }).name)
+      : [];
+    return {
+      id,
+      type,
+      name: typeof item.name === 'string' ? item.name.slice(0, 200) : '',
+      username: typeof login.username === 'string' ? login.username.slice(0, 200) : '',
+      uris: uris.slice(0, 5).map((u) => u.slice(0, 200)),
+      hasPassword: typeof login.password === 'string' && login.password !== '',
+      fields,
+    };
+  }
+
+  /** Items whose name, user name or address contains the query. Returns no secret values. */
+  async search(query: string, limit = 40): Promise<ArxItemSummary[]> {
+    const s = this.need();
+    try {
+      await this.sync();
+    } catch (e) {
+      if (!this.session) throw e;
+      // Offline: search what is cached.
+    }
+    const q = query.trim().toLowerCase();
+    const out: ArxItemSummary[] = [];
+    for (const record of s.items.values()) {
+      const item = await this.decryptItem(s, record);
+      if (!item) continue;
+      const summary = this.summarize(record.id, item);
+      if (!summary) continue;
+      const hay = `${summary.name}\n${summary.username}\n${summary.uris.join('\n')}`.toLowerCase();
+      if (q === '' || hay.includes(q)) out.push(summary);
+      if (out.length >= limit) break;
+    }
+    return out.sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  async describe(locator: string): Promise<ArxItemSummary | null> {
+    const s = this.need();
+    const { itemId } = parseArxLocator(locator);
+    const record = s.items.get(itemId);
+    if (!record) return null;
+    const item = await this.decryptItem(s, record);
+    return item ? this.summarize(itemId, item) : null;
+  }
+
+  async has(locator: string): Promise<boolean> {
+    const s = this.need();
+    const { itemId } = parseArxLocator(locator);
+    return s.items.has(itemId);
+  }
+
+  async get(locator: string): Promise<Uint8Array> {
+    const s = this.need();
+    const { itemId, field } = parseArxLocator(locator);
+    try {
+      // Pick up a password changed in Arx since the last request.
+      await this.sync();
+    } catch (e) {
+      if (!this.session) throw e;
+      // The server is unreachable: the cached ciphertext is still good unless the password was rotated.
+    }
+    const record = s.items.get(itemId);
+    if (!record) throw new SufoxError('CREDENTIAL_MISSING', 'the linked Arx item no longer exists');
+    const item = await this.decryptItem(s, record);
+    if (!item) throw new SufoxError('VAULT_UNAVAILABLE', 'the linked Arx item could not be decrypted; sign in to Arx again');
+    if (typeof item.trashedAt === 'string') throw new SufoxError('CREDENTIAL_MISSING', 'the linked Arx item is in the trash');
+    let value: unknown;
+    if (field === null) value = (item.login as Record<string, unknown> | undefined)?.password;
+    else if (Array.isArray(item.fields)) {
+      value = (item.fields.find((f) => (f as { name?: unknown })?.name === field) as { value?: unknown } | undefined)?.value;
+    }
+    if (typeof value !== 'string' || value === '') {
+      throw new SufoxError('CREDENTIAL_MISSING', 'the linked Arx item has no value in the chosen field');
+    }
+    return new TextEncoder().encode(value);
+  }
+
+  private async dropSession(): Promise<void> {
+    this.session = null;
+  }
+
+  async lock(): Promise<void> {
+    const s = this.session;
+    this.session = null;
+    if (!s) return;
+    s.items.clear();
+    try {
+      await this.http(s.baseUrl, 'POST', '/api/auth/logout', {}, s.token);
+    } catch {
+      // Best effort: the key is gone from memory either way; the session expires on the server.
+    }
+  }
+}
+
+export function arxLocator(itemId: string, field: string | null = null): string {
+  return field === null ? itemId : `${itemId}/field/${encodeURIComponent(field)}`;
+}
+
+export function parseArxLocator(locator: string): { itemId: string; field: string | null } {
+  const m = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/field\/(.+))?$/.exec(locator);
+  if (!m) throw new SufoxError('INTERNAL', 'malformed Arx reference');
+  return { itemId: m[1] as string, field: m[2] === undefined ? null : decodeURIComponent(m[2]) };
+}

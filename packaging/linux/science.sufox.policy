@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!--
+  Lets Sufox ask the operating system to confirm that the person at the keyboard approves a request:
+  the system's own dialog, your account password (or fingerprint where PAM is set up for it).
+
+  `auth_self` and no `_keep` variant: every approval that needs confirmation asks again; an answer is never
+  remembered. `no` for inactive sessions: a remote or background session cannot answer.
+
+  Install (root):  install -m 0644 science.sufox.policy /usr/share/polkit-1/actions/
+-->
+<policyconfig>
+  <vendor>Sufox</vendor>
+  <vendor_url>https://github.com/sufox/sufox</vendor_url>
+  <action id="science.sufox.approve">
+    <description>Approve a privileged command requested through Sufox</description>
+    <message>Confirm that you approve this Sufox request</message>
+    <icon_name>dialog-password</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

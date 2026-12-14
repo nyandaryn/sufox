@@ -1,0 +1,11 @@
+# A throwaway desktop for testing the real desktop app without touching the developer's session:
+# a virtual X display, a session bus, a keyring, and tools to press buttons and take screenshots.
+ARG FEDORA=44
+FROM registry.fedoraproject.org/fedora:${FEDORA}
+RUN dnf -y install --setopt=install_weak_deps=False \
+      webkit2gtk4.1 gtk3 libayatana-appindicator-gtk3 librsvg2 \
+      xorg-x11-server-Xvfb xdotool ImageMagick mesa-dri-drivers mesa-libEGL mesa-libGL \
+      dbus-daemon dbus-tools gnome-keyring libsecret \
+      google-noto-sans-fonts google-noto-sans-mono-fonts \
+      openssh-clients procps-ng libnotify \
+    && dnf clean all

@@ -1,0 +1,109 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", "Noto Sans", "Cantarell", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", "Source Code Pro", "DejaVu Sans Mono", ui-monospace, monospace;
+
+  --color-bg: #f6f5f2;
+  --color-panel: #ffffff;
+  --color-sunken: #efede8;
+  --color-line: #e2dfd8;
+  --color-ink: #1d1b18;
+  --color-muted: #6f6a61;
+  --color-accent: #e8590c;
+  --color-accent-ink: #ffffff;
+  --color-ok: #2b8a3e;
+  --color-warn: #b7791f;
+  --color-danger: #c92a2a;
+  --color-danger-soft: #fff0f0;
+  --color-warn-soft: #fff7e0;
+  --color-ok-soft: #ebf7ee;
+  --color-code: #1f1d1a;
+  --color-code-ink: #f1ede4;
+}
+
+@layer base {
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --color-bg: #151412;
+      --color-panel: #1e1c19;
+      --color-sunken: #191715;
+      --color-line: #33302b;
+      --color-ink: #f0ece4;
+      --color-muted: #a09a8e;
+      --color-accent: #ff7a2f;
+      --color-accent-ink: #1a1009;
+      --color-ok: #69db7c;
+      --color-warn: #f5c451;
+      --color-danger: #ff7b7b;
+      --color-danger-soft: #3a1b1b;
+      --color-warn-soft: #382c12;
+      --color-ok-soft: #17301d;
+      --color-code: #0f0e0d;
+      --color-code-ink: #f1ede4;
+    }
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    margin: 0;
+    background: var(--color-bg);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+    cursor: default;
+  }
+
+  .selectable,
+  .selectable * ,
+  input,
+  textarea,
+  pre,
+  code {
+    user-select: text;
+  }
+
+  input,
+  textarea,
+  select,
+  button {
+    font: inherit;
+    color: inherit;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+  }
+
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--color-line);
+    border-radius: 8px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+}
+
+@keyframes pulse-ring {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-accent) 55%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 10px transparent;
+  }
+}
+.attention {
+  animation: pulse-ring 1.6s ease-out infinite;
+}

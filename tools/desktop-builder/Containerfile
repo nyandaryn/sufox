@@ -1,0 +1,10 @@
+# Build environment for the Tauri desktop app on Fedora. The host only needs the WebKitGTK runtime
+# (webkit2gtk4.1, gtk3, libayatana-appindicator); the -devel packages live in this image.
+ARG FEDORA=44
+FROM registry.fedoraproject.org/fedora:${FEDORA}
+RUN dnf -y install --setopt=install_weak_deps=False \
+      gcc gcc-c++ make pkgconf-pkg-config file curl unzip \
+      webkit2gtk4.1-devel gtk3-devel libsoup3-devel openssl-devel \
+      libayatana-appindicator-gtk3-devel librsvg2-devel libxdo-devel \
+      rust cargo \
+    && dnf clean all

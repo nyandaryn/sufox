@@ -1,0 +1,31 @@
+{
+  "compilerOptions": {
+    "target": "ESNext",
+    "module": "Preserve",
+    "moduleResolution": "bundler",
+    "lib": ["ESNext"],
+    "types": ["bun"],
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "baseUrl": ".",
+    "paths": {
+      "@sufox/shared": ["packages/shared/src/index.ts"],
+      "@sufox/ssh": ["packages/ssh/src/index.ts"],
+      "@sufox/executor": ["packages/executor/src/index.ts"],
+      "@sufox/vault": ["packages/vault/src/index.ts"],
+      "@sufox/core": ["packages/core/src/index.ts"],
+      "@sufox/ipc": ["packages/ipc/src/index.ts"],
+      "@sufox/platform": ["packages/platform/src/index.ts"],
+      "@sufox/daemon": ["apps/daemon/src/index.ts"],
+      "@sufox/mcp": ["apps/mcp/src/index.ts"],
+      "@sufox/remote": ["apps/remote/src/index.ts"]
+    }
+  },
+  "include": ["packages/*/src", "apps/daemon/src", "apps/cli/src", "apps/mcp/src", "apps/remote/src", "tests", "tools/*.ts"]
+}

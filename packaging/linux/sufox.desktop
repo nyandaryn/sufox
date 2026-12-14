@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Sufox
+GenericName=Privileged access for AI agents
+Comment=Approve the commands your AI agents ask to run on your servers
+# Started from a menu the app has no token; it asks the running broker to show the real window.
+Exec=sufox ui
+Icon=sufox
+Terminal=false
+Categories=System;Security;
+StartupWMClass=sufox-desktop

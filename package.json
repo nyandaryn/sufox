@@ -1,0 +1,31 @@
+{
+  "name": "sufox",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Human-approved privileged access for AI agents. Give agents access, not passwords.",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "engines": {
+    "bun": ">=1.4.0"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "biome check",
+    "test": "bun test packages apps",
+    "test:integration": "bun test tests/integration",
+    "test:security": "bun test tests/security",
+    "test:all": "bun test",
+    "check": "bun run typecheck && bun run lint && bun run test",
+    "build": "bun tools/build.ts",
+    "dev:daemon": "bun apps/cli/src/main.ts daemon run",
+    "sufox": "bun apps/cli/src/main.ts"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.0.0",
+    "@types/bun": "^1.4.0",
+    "typescript": "^5.9.0"
+  }
+}
