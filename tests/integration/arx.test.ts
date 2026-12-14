@@ -85,6 +85,32 @@ describe.skipIf(!arxAvailable())('Arx vault provider', () => {
     await vault.lock();
   });
 
+  test('a "server" item gives its password and is listed before logins', async () => {
+    const now = new Date().toISOString();
+    const serverId = await account.putItem({
+      type: 'server',
+      name: 'zeta box',
+      notes: '',
+      favorite: false,
+      folderId: null,
+      fields: [{ name: 'root', value: 'root-pass', hidden: true }],
+      createdAt: now,
+      updatedAt: now,
+      trashedAt: null,
+      server: { host: 'zeta.example', port: 2222, username: 'ops', password: 'server-sudo-pass', sshKeyId: null },
+      passwordHistory: [],
+    });
+    const vault = new ArxVault({ serverUrl: server.url, email });
+    await vault.login(master);
+    const all = await vault.search('');
+    expect(all[0]).toMatchObject({ id: serverId, type: 'server', name: 'zeta box', username: 'ops', uris: ['zeta.example:2222'], hasPassword: true, fields: ['root'] });
+    expect((await vault.search('zeta.exam')).map((f) => f.id)).toEqual([serverId]);
+    expect(JSON.stringify(all)).not.toContain('server-sudo-pass');
+    expect(text(await vault.get(arxLocator(serverId)))).toBe('server-sudo-pass');
+    expect(text(await vault.get(arxLocator(serverId, 'root')))).toBe('root-pass');
+    await vault.lock();
+  });
+
   test('plain http to a remote server is refused', () => {
     expect(() => new ArxVault({ serverUrl: 'http://arx.example.com', email })).toThrow(SufoxError);
   });

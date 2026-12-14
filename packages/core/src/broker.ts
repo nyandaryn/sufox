@@ -8,8 +8,12 @@
  *  - a grant is consumed atomically, once; nothing is retried or resumed after a restart;
  *  - an outcome that is not known is recorded as unknown.
  */
+
 import type { Database } from 'bun:sqlite';
-import type { Operation, Outcome } from '@sufox/executor';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import type { Operation, Outcome, ProbeResult } from '@sufox/executor';
 import {
   type AccessMode,
   type ArgConstraint,
@@ -73,7 +77,7 @@ import {
 import { checkCommand, checkConstraints, checkRunAs, matchesConstraints, RateLimiter } from './policy.ts';
 import type { AdminContext, BrokerEventListener, ExecutorPort, OsAuthPort } from './ports.ts';
 import { assessRisk, needsTypedConfirmation, shellEscape } from './risk.ts';
-import { checkRestrictedAction, remoteSetupScript, restrictedSetupScript } from './setup.ts';
+import { checkRestrictedAction, remoteSetupScript, restrictedSetupScript, SERVICE_USER } from './setup.ts';
 
 export interface BrokerDeps {
   db: Database;
@@ -88,6 +92,36 @@ export interface BrokerDeps {
   onNeedUi?: (reason: string) => void;
   insecureDevMode?: boolean;
   hardening?: { nonDumpable: boolean; peerCredentials: boolean };
+  /** Local path of the Sufox Remote gate program for a target platform, or null if this installation has none. */
+  gateBinary?: (arch: 'x64' | 'arm64', libc: 'glibc' | 'musl') => string | null;
+  /** Where the owner's own SSH keys are looked for when they set a server up. Defaults to the home directory. */
+  homeDir?: string;
+}
+
+/** Which login the owner lends for the one-time server setup. Never a secret: a choice and a path. */
+export type SetupIdentity = { kind: 'current' } | { kind: 'own' } | { kind: 'file'; path: string };
+
+export interface SetupOptionsView {
+  mode: AccessMode;
+  /** The host already logs in with Sufox's own account and key. */
+  adopted: boolean;
+  serviceUser: string;
+  adminUser: string;
+  identity: SetupIdentity;
+  identities: { identity: SetupIdentity; label: string }[];
+  /** A stored sudo password exists and is used when none is typed. */
+  storedPassword: boolean;
+  /** Sufox Remote only: the gate program is installed locally for these platforms. */
+  gatePlatforms: string[];
+}
+
+export interface SetupResult {
+  ok: boolean;
+  stage: 'connect' | 'upload' | 'install' | 'verify' | 'done';
+  message: string;
+  /** What the setup script printed on the server (bounded). */
+  output: string;
+  host: AdminHostView;
 }
 
 interface StoredResult {
@@ -132,6 +166,8 @@ export interface AdminHostView {
   remote: HostRecord['remote'];
   sourceAlias: string | null;
   bound: boolean | null;
+  /** Restricted and Remote modes: whether the server was set up and Sufox uses its own account there. `null` in Password mode. */
+  setUp: boolean | null;
 }
 
 export interface RegisterHostInput {
@@ -1567,6 +1603,7 @@ export class Broker {
       remote: h.remote,
       sourceAlias: h.sourceAlias,
       bound: h.verifiedAt ? await this.boundState(h) : null,
+      setUp: h.mode === 'password' ? null : this.adopted(h),
     };
   }
 
@@ -1802,6 +1839,7 @@ export class Broker {
       // same
     }
     this.hosts.delete(id);
+    this.deps.db.query('DELETE FROM settings WHERE key = ?').run(`setup:${id}`);
     this.audit.append({ type: 'host.deleted', hostId: id, hostAlias: h.alias, details: { channel: ctx.channel } });
     this.emit('hosts', null);
   }
@@ -2121,50 +2159,293 @@ export class Broker {
   }
 
   /**
-   * Creates an SSH key that only Sufox uses for a host (Restricted Access Mode and Sufox Remote), so the
-   * account behind it is not one the agent also logs into with the user's own key.
+   * Creates the SSH key that only Sufox uses for a host (Restricted Access Mode and Sufox Remote). The host
+   * keeps its current login until the server accepts the new one: see `adoptServiceAccount`.
    */
   async adminGenerateHostKey(hostId: string, ctx: AdminContext): Promise<{ publicKey: string; path: string }> {
     this.requireUnlocked();
     const h = this.needHost(hostId);
-    const path = `${this.deps.keysDir}/${h.id}`;
+    const path = this.dedicatedKeyPath(h);
     const publicKey = await this.deps.executor.generateKey(path, `sufox-${h.alias}`);
-    // From now on only this key is offered to the host: not the user's own keys, not the agent's.
-    this.hosts.save({ ...this.needHost(hostId), identityFiles: [path], certificateFiles: [], identityAgent: 'none', updatedAt: this.iso() });
     this.audit.append({ type: 'host.key_generated', hostId, hostAlias: h.alias, details: { channel: ctx.channel } });
-    this.emit('hosts', null);
     return { publicKey, path };
   }
 
-  private async dedicatedPublicKey(h: HostRecord): Promise<string | null> {
-    const path = `${this.deps.keysDir}/${h.id}`;
-    if (!h.identityFiles.includes(path)) return null;
+  private dedicatedKeyPath(h: HostRecord): string {
+    return `${this.deps.keysDir}/${h.id}`;
+  }
+
+  private setupMemory(hostId: string): { serviceUser: string; adminUser: string; identity: SetupIdentity } | null {
     try {
-      return await this.deps.executor.generateKey(path, `sufox-${h.alias}`);
+      const raw = this.settingsStore.getRaw(`setup:${hostId}`);
+      const v = raw ? (JSON.parse(raw) as { serviceUser?: unknown; adminUser?: unknown; identity?: SetupIdentity }) : null;
+      if (!v || typeof v.serviceUser !== 'string' || typeof v.adminUser !== 'string' || !v.identity) return null;
+      return { serviceUser: v.serviceUser, adminUser: v.adminUser, identity: v.identity };
     } catch {
       return null;
     }
   }
 
+  private ownKeyFiles(): string[] {
+    const dir = join(this.deps.homeDir ?? homedir(), '.ssh');
+    return ['id_ed25519', 'id_ecdsa', 'id_rsa'].map((n) => join(dir, n)).filter((p) => existsSync(p));
+  }
+
+  /** True once the host logs in with Sufox's own key as the account that setup created. */
+  private adopted(h: HostRecord): boolean {
+    return h.identityFiles.length === 1 && h.identityFiles[0] === this.dedicatedKeyPath(h) && this.setupMemory(h.id)?.serviceUser === h.sshUser;
+  }
+
+  private setupMode(h: HostRecord): void {
+    if (h.mode === 'restricted') {
+      if (!h.restrictedActions?.length) throw new SufoxError('INVALID_REQUEST', 'add at least one allowed command first');
+    } else if (h.mode === 'remote') {
+      if (!h.remote) throw new SufoxError('INVALID_REQUEST', 'save the server identifier and the gate path first');
+    } else throw new SufoxError('INVALID_REQUEST', 'this host uses a stored password; there is nothing to install on the server');
+  }
+
+  /** Defaults for the "Set up the server" form. */
+  adminSetupOptions(hostId: string): SetupOptionsView {
+    const h = this.needHost(hostId);
+    const memory = this.setupMemory(hostId);
+    const adopted = this.adopted(h);
+    // A host that still uses the login it was registered with can lend exactly that login.
+    const currentUsable = !h.identityFiles.includes(this.dedicatedKeyPath(h));
+    const identities: SetupOptionsView['identities'] = [];
+    if (currentUsable) identities.push({ identity: { kind: 'current' }, label: 'The login this server uses now' });
+    const own = this.ownKeyFiles();
+    identities.push({ identity: { kind: 'own' }, label: own.length ? `Your SSH agent and ${own.map((p) => `~/.ssh/${p.split('/').pop()}`).join(', ')}` : 'Your SSH agent' });
+    const remembered = memory?.identity.kind === 'file' ? memory.identity : null;
+    if (remembered) identities.push({ identity: remembered, label: remembered.path });
+    const pick = memory && (memory.identity.kind !== 'current' || currentUsable) ? memory.identity : currentUsable ? ({ kind: 'current' } as const) : ({ kind: 'own' } as const);
+    const platforms: string[] = [];
+    for (const arch of ['x64', 'arm64'] as const)
+      for (const libc of ['glibc', 'musl'] as const) if (this.deps.gateBinary?.(arch, libc)) platforms.push(`linux-${arch}${libc === 'musl' ? '-musl' : ''}`);
+    return {
+      mode: h.mode,
+      adopted,
+      serviceUser: adopted ? h.sshUser : (memory?.serviceUser ?? 'sufox'),
+      adminUser: memory?.adminUser ?? (adopted ? '' : h.sshUser),
+      identity: pick,
+      identities,
+      storedPassword: h.credentialRef !== null,
+      gatePlatforms: platforms,
+    };
+  }
+
   /** The script the owner runs as root on the server to set up the host's password-less mode. */
-  async adminSetupScript(hostId: string): Promise<{ mode: AccessMode; script: string; dedicatedKey: boolean }> {
+  async adminSetupScript(hostId: string, serviceUser?: string): Promise<{ mode: AccessMode; script: string; dedicatedKey: boolean; serviceUser: string }> {
     this.requireUnlocked();
     const h = this.needHost(hostId);
-    const publicKey = await this.dedicatedPublicKey(h);
-    if (h.mode === 'restricted') {
-      if (!h.restrictedActions?.length) throw new SufoxError('INVALID_REQUEST', 'add at least one allowed action first');
-      return { mode: h.mode, dedicatedKey: publicKey !== null, script: restrictedSetupScript({ alias: h.alias, user: h.sshUser, publicKey, actions: h.restrictedActions }) };
+    this.setupMode(h);
+    const user = serviceUser ?? h.sshUser;
+    return { mode: h.mode, dedicatedKey: true, serviceUser: user, script: await this.setupScriptFor(h, user) };
+  }
+
+  private async setupScriptFor(h: HostRecord, user: string, gateSha256?: string): Promise<string> {
+    const publicKey = await this.deps.executor.generateKey(this.dedicatedKeyPath(h), `sufox-${h.alias}`);
+    if (h.mode === 'restricted') return restrictedSetupScript({ alias: h.alias, user, publicKey, actions: h.restrictedActions ?? [] });
+    if (!h.remote) throw new SufoxError('INVALID_REQUEST', 'save the server identifier and the gate path first');
+    const key = await this.signingKey(true);
+    return remoteSetupScript({
+      alias: h.alias,
+      user,
+      audience: h.remote.audience,
+      gatePath: h.remote.gatePath,
+      publicKey,
+      signingKey: { keyId: key.keyId, publicKey: key.publicKey },
+      ...(gateSha256 ? { gateSha256 } : {}),
+    });
+  }
+
+  /**
+   * Checks that the server accepts Sufox's own key for `serviceUser` and does what the mode promises, then
+   * switches the host to that login. The record changes only after the check passed.
+   */
+  private async adoptServiceAccount(id: string, serviceUser: string): Promise<{ ok: boolean; message: string }> {
+    const old = this.needHost(id);
+    const next: HostRecord = { ...old, sshUser: serviceUser, identityFiles: [this.dedicatedKeyPath(old)], certificateFiles: [], identityAgent: 'none', updatedAt: this.iso() };
+    try {
+      if (old.mode === 'restricted') {
+        const probe = await this.deps.executor.probe(next);
+        if (probe.problems.length) return { ok: false, message: `The new account logs in, but: ${probe.problems[0]}` };
+        next.probe = probe;
+        next.sudoPath = probe.sudoRootOwned ? probe.sudoPath : null;
+      } else {
+        if (!old.remote) return { ok: false, message: 'Sufox Remote is not configured for this host.' };
+        // The whole chain at once: key, forced command, sudoers rule, trusted signing key, audience.
+        const key = await this.signingKey(false);
+        const nowSec = Math.floor(this.now() / 1000);
+        const grant: Grant = {
+          v: 1,
+          aud: old.remote.audience,
+          iat: nowSec,
+          exp: nowSec + 60,
+          nonce: crypto.randomUUID().replaceAll('-', ''),
+          rid: `setup-${id}`.slice(0, 64),
+          runAs: 'root',
+          argv: ['true'],
+          timeoutSec: 20,
+        };
+        const line = new TextEncoder().encode(`${JSON.stringify(signGrant(grant, key))}\n`);
+        const out = await this.deps.executor.run(next, { type: 'remote', gatePath: old.remote.gatePath, grantLine: line, nonce: grant.nonce }, { timeoutMs: 30_000, maxOutputBytes: 4096 });
+        const policyOnly = out.kind !== 'completed' && out.error.code === 'GRANT_REJECTED' && out.error.details?.reason === 'POLICY';
+        if (out.kind !== 'completed' && !policyOnly) return { ok: false, message: `The gate on the server did not accept a test permit: ${out.error.message}` };
+        if (out.kind === 'completed' && out.exitCode !== 0) return { ok: false, message: `The gate ran the test command but it failed with status ${out.exitCode}.` };
+        next.probe = null;
+        next.sudoPath = null;
+      }
+    } catch (e) {
+      return { ok: false, message: e instanceof SufoxError ? e.message : 'The server could not be reached with the new account.' };
     }
-    if (h.mode === 'remote') {
-      if (!h.remote) throw new SufoxError('INVALID_REQUEST', 'set the audience name and the gate path first');
-      const key = await this.signingKey(true);
-      return {
-        mode: h.mode,
-        dedicatedKey: publicKey !== null,
-        script: remoteSetupScript({ alias: h.alias, user: h.sshUser, audience: h.remote.audience, gatePath: h.remote.gatePath, publicKey, signingKey: { keyId: key.keyId, publicKey: key.publicKey } }),
+    await this.writeBinding(next);
+    for (const r of this.requests.where("host_id = ? AND status = 'pending_approval'", [id])) this.cancel(r, 'the login of the host changed');
+    this.permissions.revokeAll(next.updatedAt, 'host_id = ?', [id]);
+    this.hosts.save(next);
+    this.emit('hosts', null);
+    return { ok: true, message: '' };
+  }
+
+  private rememberSetup(hostId: string, serviceUser: string, adminUser: string, identity: SetupIdentity): void {
+    this.settingsStore.setRaw(`setup:${hostId}`, JSON.stringify({ serviceUser, adminUser, identity }));
+    this.emit('hosts', null);
+  }
+
+  /** After the owner ran the script by hand: verify and switch to the account it created. */
+  async adminAdoptSetup(input: { id: string; serviceUser: string }, ctx: AdminContext): Promise<SetupResult> {
+    this.requireUnlocked();
+    const h = this.needHost(input.id);
+    this.setupMode(h);
+    if (!SERVICE_USER.test(input.serviceUser) || input.serviceUser === 'root') throw new SufoxError('INVALID_REQUEST', 'invalid account name for Sufox');
+    const memory = this.setupMemory(h.id);
+    const res = await this.adoptServiceAccount(h.id, input.serviceUser);
+    if (res.ok) this.rememberSetup(h.id, input.serviceUser, memory?.adminUser ?? (h.sshUser === input.serviceUser ? '' : h.sshUser), memory?.identity ?? { kind: 'own' });
+    this.audit.append({
+      type: 'host.setup',
+      hostId: h.id,
+      hostAlias: h.alias,
+      details: { ok: res.ok, how: 'by hand', mode: h.mode, serviceUser: input.serviceUser, stage: res.ok ? 'done' : 'verify', channel: ctx.channel },
+    });
+    return {
+      ok: res.ok,
+      stage: res.ok ? 'done' : 'verify',
+      message: res.ok ? `Sufox now logs in as ${input.serviceUser} with its own key.` : res.message,
+      output: '',
+      host: await this.adminHostView(this.needHost(h.id)),
+    };
+  }
+
+  private readonly setupRunning = new Set<string>();
+
+  /**
+   * One-time server setup on the owner's behalf: logs in with a login the owner lends for this run,
+   * installs the account, key and sudo rule (and the gate program for Sufox Remote) as root, then switches
+   * the host to the new account. Only the admin channel can ask for this; the sudo password, if one is
+   * typed, is used for this run and not stored.
+   */
+  async adminRunSetup(input: { id: string; serviceUser: string; adminUser: string; identity: SetupIdentity; sudoPassword?: string }, ctx: AdminContext): Promise<SetupResult> {
+    this.requireUnlocked();
+    const h = this.needHost(input.id);
+    this.setupMode(h);
+    const { serviceUser, adminUser, identity } = input;
+    if (!SERVICE_USER.test(serviceUser) || serviceUser === 'root')
+      throw new SufoxError('INVALID_REQUEST', 'the account for Sufox must be a new name such as "sufox": lowercase letters, digits, "-" or "_", and not root');
+    checkRunAs(adminUser);
+    if (adminUser === serviceUser) throw new SufoxError('INVALID_REQUEST', 'the account for Sufox must differ from the login you set the server up with');
+    let login: HostRecord;
+    if (identity.kind === 'current') {
+      if (h.identityFiles.includes(this.dedicatedKeyPath(h))) throw new SufoxError('INVALID_REQUEST', 'this host no longer has the login it was added with; choose your own SSH keys');
+      login = { ...h, sshUser: adminUser, sudoPath: null };
+    } else if (identity.kind === 'own') {
+      login = { ...h, sshUser: adminUser, identityFiles: this.ownKeyFiles(), certificateFiles: [], identityAgent: 'env', sudoPath: null };
+    } else {
+      if (!identity.path.startsWith('/') || identity.path.includes('\0') || !existsSync(identity.path)) throw new SufoxError('INVALID_REQUEST', 'the key file was not found; give its full path');
+      login = { ...h, sshUser: adminUser, identityFiles: [identity.path], certificateFiles: [], identityAgent: 'env', sudoPath: null };
+    }
+    if (this.setupRunning.has(h.id)) throw new SufoxError('INVALID_REQUEST', 'setup is already running for this host');
+    this.setupRunning.add(h.id);
+    const done = async (ok: boolean, stage: SetupResult['stage'], message: string, output = ''): Promise<SetupResult> => {
+      this.audit.append({ type: 'host.setup', hostId: h.id, hostAlias: h.alias, details: { ok, how: 'by Sufox', mode: h.mode, adminUser, serviceUser, stage, channel: ctx.channel } });
+      return { ok, stage, message, output: output.length > 6000 ? `…${output.slice(-6000)}` : output, host: await this.adminHostView(this.needHost(h.id)) };
+    };
+    const text = (e: unknown) => (e instanceof SufoxError ? e.message : 'unexpected error');
+    try {
+      // 1. Log in as the owner and see what kind of account it is.
+      let probe: ProbeResult;
+      try {
+        probe = await this.deps.executor.probe(login);
+      } catch (e) {
+        return await done(false, 'connect', `Could not log in as ${adminUser}: ${text(e)}`);
+      }
+      const isRoot = probe.remoteUid === 0;
+      if (!probe.quotingOk || (probe.os && probe.os !== 'Linux')) return await done(false, 'connect', probe.problems[0] ?? 'This server cannot be set up by Sufox.');
+      if (!isRoot && !(probe.sudoPath && probe.sudoRootOwned)) return await done(false, 'connect', `${adminUser} is not root and no usable sudo was found on the server.`);
+      if (!isRoot && probe.sudoAuth === 'denied') return await done(false, 'connect', `${adminUser} is not allowed to use sudo on the server.`);
+      if (!isRoot && probe.sudoAuth === 'tty') return await done(false, 'connect', 'sudo on the server requires a terminal (requiretty); run the script by hand instead.');
+      login = { ...login, sudoPath: isRoot ? null : probe.sudoPath };
+
+      const typed = input.sudoPassword;
+      const ref = h.credentialRef;
+      const secret = typed ? async () => new TextEncoder().encode(typed) : ref && !this.adopted(h) ? () => this.deps.vaults.get(ref) : null;
+      if (!isRoot && probe.sudoAuth === 'password' && !secret) return await done(false, 'connect', `sudo asks ${adminUser} for a password: type it in the form. It is used once and not stored.`);
+      const plain = (argv: string[], timeoutMs = 30_000) => this.deps.executor.run(login, { type: 'exec', argv }, { timeoutMs, maxOutputBytes: 64 * 1024 });
+      const asRoot = (argv: string[], timeoutMs: number) => {
+        const opts = { timeoutMs, maxOutputBytes: 64 * 1024 };
+        if (isRoot) return this.deps.executor.run(login, { type: 'exec', argv }, opts);
+        return this.deps.executor.run(login, { type: 'sudo', argv, runAs: 'root', auth: secret ? 'pw' : 'none' }, secret ? { ...opts, secret } : opts);
       };
+
+      // 2. Sufox Remote: bring the gate program for this server's platform.
+      let uploaded: { dir: string; path: string; sha256: string } | null = null;
+      if (h.mode === 'remote') {
+        const facts = await plain([
+          '/bin/sh',
+          '-c',
+          'uname -m; if getconf GNU_LIBC_VERSION >/dev/null 2>&1; then echo glibc; elif ls /lib/ld-musl-* >/dev/null 2>&1; then echo musl; else echo unknown; fi',
+        ]);
+        if (facts.kind !== 'completed' || facts.exitCode !== 0) return await done(false, 'connect', 'The server did not report its platform.');
+        const [machine = '', libcName = ''] = facts.stdout.trim().split('\n');
+        const arch = /^(x86_64|amd64)$/.test(machine) ? 'x64' : /^(aarch64|arm64)$/.test(machine) ? 'arm64' : null;
+        const libc = libcName === 'glibc' || libcName === 'musl' ? libcName : null;
+        if (!arch || !libc) return await done(false, 'upload', `Sufox Remote has no program for this server (${machine || 'unknown'}, ${libcName || 'unknown'}).`);
+        const local = this.deps.gateBinary?.(arch, libc) ?? null;
+        if (!local)
+          return await done(
+            false,
+            'upload',
+            `This Sufox installation does not include the sufox-remote program for linux-${arch}${libc === 'musl' ? '-musl' : ''}. Build it (bun tools/build.ts remote) and install again.`,
+          );
+        try {
+          uploaded = await this.deps.executor.upload(login, local, 'sufox-remote');
+        } catch (e) {
+          return await done(false, 'upload', text(e));
+        }
+      }
+
+      // 3. Install as root.
+      let out: Outcome;
+      try {
+        const script = await this.setupScriptFor(h, serviceUser, uploaded?.sha256);
+        out = await asRoot(['/bin/sh', '-c', script, 'sufox-setup', ...(uploaded ? [uploaded.path] : [])], 180_000);
+      } finally {
+        if (uploaded) await plain(['rm', '-rf', '--', uploaded.dir]).catch(() => undefined);
+      }
+      if (out.kind === 'unknown')
+        return await done(false, 'install', 'The connection dropped while the server was being set up. Run it again: every step is safe to repeat.', `${out.stdout}${out.stderr}`);
+      if (out.kind === 'not_started') return await done(false, 'install', `Nothing was changed on the server: ${out.error.message}`);
+      const printed = `${out.stdout}${out.stderr}`.trim();
+      if (out.exitCode !== 0) return await done(false, 'install', `The setup stopped on the server (status ${out.exitCode}). Its last lines are below.`, printed);
+
+      // 4. Prove the new login works, then use it.
+      const adopted = await this.adoptServiceAccount(h.id, serviceUser);
+      if (!adopted.ok) return await done(false, 'verify', `The server is set up, but Sufox could not use the new account yet. ${adopted.message}`, printed);
+      // "The login it was added with" no longer exists on the record: remember what it was made of.
+      const firstKey = h.identityFiles[0];
+      this.rememberSetup(h.id, serviceUser, adminUser, identity.kind === 'current' ? (firstKey ? { kind: 'file', path: firstKey } : { kind: 'own' }) : identity);
+      return await done(true, 'done', `Done. Sufox now logs in as ${serviceUser} with its own key${h.mode === 'remote' ? ', and the gate on the server accepted a test permit' : ''}.`, printed);
+    } finally {
+      this.setupRunning.delete(h.id);
     }
-    throw new SufoxError('INVALID_REQUEST', 'this host uses a stored password; there is nothing to install on the server');
   }
 
   adminAuditQuery(q: AuditQuery): AuditEventView[] {

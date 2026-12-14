@@ -39,7 +39,8 @@ against and, as plainly, what it does not.
 - **Lock and Emergency stop**: refuse everything, revoke permissions, stop running commands.
 - **Two modes without a password**: [Restricted](docs/adr/0007-restricted-and-remote.md) (the server
   allows only listed commands) and Sufox Remote (the server checks a signed, short-lived permit for each
-  command).
+  command). One button sets the server up: Sufox logs in once with your own access,
+  creates an account of its own and switches to it.
 - **Activity log** of every request, decision and result.
 
 It does not: hand out passwords, run shell command lines or interactive programs, approve anything from
@@ -54,6 +55,7 @@ is compiled in a container, so you need no development packages).
 ```sh
 bun install
 bun tools/build.ts sufox          # dist/sufox: broker, CLI and MCP server in one file
+bun tools/build.ts remote         # dist/sufox-remote-linux-*: the server-side gate for Sufox Remote
 tools/build-desktop.sh            # dist/sufox-desktop: the approval app
 sudo packaging/linux/install.sh   # or without sudo, into ~/.local/bin
 sufox init                        # creates local state, starts the broker, installs autostart

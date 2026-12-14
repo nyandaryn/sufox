@@ -48,6 +48,9 @@ const ADMIN_METHODS: &[&str] = &[
     "hosts.probe",
     "hosts.generateKey",
     "hosts.setupScript",
+    "hosts.setupOptions",
+    "hosts.runSetup",
+    "hosts.adoptSetup",
     "credentials.set",
     "credentials.linkArx",
     "credentials.delete",
@@ -133,7 +136,9 @@ async fn admin_call(admin: State<'_, Arc<Admin>>, method: String, params: Option
         .send(&method, params.unwrap_or(Value::Null))
         .map_err(|_| error("BROKER_UNAVAILABLE", "the connection to the Sufox broker is closed"))?;
     // Approvals that need the operating system's confirmation stay open while its dialog is shown.
-    match tokio::time::timeout(Duration::from_secs(200), rx).await {
+    // Setting a server up copies a program there, which can take minutes on a slow link.
+    let wait = if method == "hosts.runSetup" { 25 * 60 } else { 200 };
+    match tokio::time::timeout(Duration::from_secs(wait), rx).await {
         Ok(Ok(reply)) => {
             if reply.get("ok").and_then(Value::as_bool) == Some(true) {
                 Ok(reply.get("result").cloned().unwrap_or(Value::Null))

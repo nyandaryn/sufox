@@ -5,8 +5,8 @@
  *   admin.sock  the desktop UI that this broker started itself, proven by a one-time token handed to that
  *               child process over a pipe. Nothing an agent can run gets that token by asking.
  */
-import { chmodSync, existsSync, readdirSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, existsSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { type AdminContext, Broker, type ExecutorPort, type OsAuthPort, openDatabase, SettingsStore } from '@sufox/core';
 import { type Connection, listenRpc, type RpcServer } from '@sufox/ipc';
 import { cleanEnv, ensurePrivateDir, exeOf, findUiBinary, hardenProcess, isAlive, notify, polkitOsAuth, readProc, resolvePaths, type SufoxPaths, systemBinary } from '@sufox/platform';
@@ -34,6 +34,8 @@ export interface DaemonOptions {
   sshConfigFile?: string;
   knownHostsFile?: string;
   spawnUi?: boolean;
+  /** Where the Sufox Remote gate programs are; defaults to `../lib/sufox` and the directory of this executable. */
+  gateDir?: string;
   /** `false` keeps the broker from posting desktop notifications (tests run on a real desktop). */
   desktopNotifications?: boolean;
 }
@@ -177,6 +179,19 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     insecureDevMode,
     hardening: { nonDumpable, peerCredentials: peerProbe },
     onNeedUi: () => void startUi('requests', undefined),
+    gateBinary: (arch, libc) => {
+      const name = `sufox-remote-linux-${arch}${libc === 'musl' ? '-musl' : ''}`;
+      const self = dirname(process.execPath);
+      for (const dir of opts.gateDir ? [opts.gateDir] : [join(self, '..', 'lib', 'sufox'), self]) {
+        const path = join(dir, name);
+        try {
+          if (statSync(path).isFile()) return path;
+        } catch {
+          // not here
+        }
+      }
+      return null;
+    },
   });
   broker.start();
 

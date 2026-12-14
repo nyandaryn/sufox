@@ -19,6 +19,8 @@ export interface ExecutorPort {
   resolve(alias: string): Promise<EffectiveConfig>;
   /** Creates an Ed25519 key pair at `path` (0600) and returns the public key line. */
   generateKey(path: string, comment: string): Promise<string>;
+  /** Copies a local file into a fresh private directory on the host; returns where it landed and its SHA-256. */
+  upload(host: HostRecord, localPath: string, name: string): Promise<{ dir: string; path: string; sha256: string }>;
 }
 
 /**

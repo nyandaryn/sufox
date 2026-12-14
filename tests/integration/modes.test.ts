@@ -96,6 +96,9 @@ describe.skipIf(!available)('password-less modes', () => {
     const setup = await admin.call<{ script: string; dedicatedKey: boolean }>('hosts.setupScript', { id: host.id });
     expect(setup.dedicatedKey).toBe(true);
     install(setup.script);
+    // The host keeps its old login until the server is shown to accept the new one.
+    const adopted = await admin.call<{ ok: boolean; message: string }>('hosts.adoptSetup', { id: host.id, serviceUser: 'sfxr' });
+    expect(adopted).toMatchObject({ ok: true });
     const probed = await admin.call<{ probe: { sudoAuth: string; problems: string[] } }>('hosts.probe', { id: host.id });
     expect(probed.probe.problems).toEqual([]);
 
@@ -164,6 +167,8 @@ describe.skipIf(!available)('password-less modes', () => {
       const outText = install(setup.script, [gateCopy]);
       expect(outText).toContain('audience: test-server-1');
       expect(outText).toContain('interpreters and shells: refused');
+      const adopted = await admin.call<{ ok: boolean; message: string }>('hosts.adoptSetup', { id: host.id, serviceUser: 'sfxg' });
+      expect(adopted).toMatchObject({ ok: true });
 
       const run = runCli(['sudo', 'gated', '--json', '--', 'id', '-u'], d.env);
       await approveNext();
@@ -177,7 +182,8 @@ describe.skipIf(!available)('password-less modes', () => {
       expect(f.status).toBe('failed');
       expect(f.exitCode).toBe(2);
       expect(f.stderr).toContain('No such file');
-      expect(t.exec('grep -c accepted /var/log/sufox-remote.log').out.trim()).toBe('2');
+      // the test permit of the adoption check, then the two commands above
+      expect(t.exec('grep -c accepted /var/log/sufox-remote.log').out.trim()).toBe('3');
     }, 120_000);
 
     test('the SSH key alone runs nothing: no grant, no command', async () => {

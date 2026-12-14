@@ -107,6 +107,7 @@ export interface AdminHost {
   remote: { audience: string; gatePath: string } | null;
   sourceAlias: string | null;
   bound: boolean | null;
+  setUp: boolean | null;
 }
 
 export interface Inspection {

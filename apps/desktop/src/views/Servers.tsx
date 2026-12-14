@@ -17,6 +17,7 @@ function readiness(h: AdminHost): { tone: 'ok' | 'warn' | 'danger' | 'neutral'; 
   }
   if (h.mode === 'restricted' && !h.restrictedActions?.length) return { tone: 'warn', text: 'no actions allowed' };
   if (h.mode === 'remote' && !h.remote) return { tone: 'warn', text: 'gate not set up' };
+  if (h.setUp === false) return { tone: 'warn', text: 'server not set up' };
   return { tone: 'ok', text: 'ready' };
 }
 
@@ -418,16 +419,180 @@ function parseActions(text: string): string[][] {
     .map((l) => l.split(/\s+/));
 }
 
+type SetupIdentity = { kind: 'current' } | { kind: 'own' } | { kind: 'file'; path: string };
+
+interface SetupOptions {
+  mode: AdminHost['mode'];
+  adopted: boolean;
+  serviceUser: string;
+  adminUser: string;
+  identity: SetupIdentity;
+  identities: { identity: SetupIdentity; label: string }[];
+  storedPassword: boolean;
+  gatePlatforms: string[];
+}
+
+interface SetupResult {
+  ok: boolean;
+  stage: 'connect' | 'upload' | 'install' | 'verify' | 'done';
+  message: string;
+  output: string;
+}
+
+const identityKey = (i: SetupIdentity) => (i.kind === 'file' ? `file:${i.path}` : i.kind);
+
+/** Installs the account, key and sudo rule on the server: by Sufox with a login the owner lends once, or by hand. */
+function ServerSetup({ h, onChange }: { h: AdminHost; onChange: () => void }) {
+  const [opts, setOpts] = useState<SetupOptions | null>(null);
+  const [serviceUser, setServiceUser] = useState('sufox');
+  const [adminUser, setAdminUser] = useState('');
+  const [identity, setIdentity] = useState('own');
+  const [keyPath, setKeyPath] = useState('');
+  const [password, setPassword] = useState('');
+  const [result, setResult] = useState<SetupResult | null>(null);
+  const [script, setScript] = useState<string | null>(null);
+
+  const load = useAction(async () => {
+    const o = await call<SetupOptions>('hosts.setupOptions', { id: h.id });
+    setOpts(o);
+    setServiceUser(o.serviceUser);
+    setAdminUser(o.adminUser);
+    setIdentity(identityKey(o.identity));
+  });
+  // biome-ignore lint/correctness/useExhaustiveDependencies: load once per host and mode (the component is keyed by both)
+  useEffect(() => {
+    void load.run();
+  }, []);
+
+  const chosen = (): SetupIdentity => {
+    if (identity === 'other') return { kind: 'file', path: keyPath.trim() };
+    return opts?.identities.find((i) => identityKey(i.identity) === identity)?.identity ?? { kind: 'own' };
+  };
+  const run = useAction(async () => {
+    setResult(null);
+    const r = await call<SetupResult>('hosts.runSetup', {
+      id: h.id,
+      serviceUser: serviceUser.trim(),
+      adminUser: adminUser.trim(),
+      identity: chosen(),
+      ...(password ? { sudoPassword: password } : {}),
+    });
+    setPassword('');
+    setResult(r);
+    if (r.ok) await load.run();
+    onChange();
+  });
+  const getScript = useAction(async () => setScript((await call<{ script: string }>('hosts.setupScript', { id: h.id, serviceUser: serviceUser.trim() })).script));
+  const adopt = useAction(async () => {
+    setResult(null);
+    const r = await call<SetupResult>('hosts.adoptSetup', { id: h.id, serviceUser: serviceUser.trim() });
+    setResult(r);
+    if (r.ok) await load.run();
+    onChange();
+  });
+
+  const remote = h.mode === 'remote';
+  return (
+    <div className="space-y-3 rounded-lg border border-line p-3">
+      <div>
+        <p className="text-sm font-medium">Set up the server</p>
+        <p className="text-xs text-muted">
+          Sufox gets an account of its own on the server, with a key only Sufox holds. That account can do one thing:{' '}
+          {remote ? 'start the gate program, which runs a command only with a permit you approved' : 'run the commands listed above'}. Your own login and its keys are not touched.
+        </p>
+      </div>
+      <ErrorNote error={load.error} />
+      {opts?.adopted ? (
+        <Note tone="ok">
+          This server is set up: Sufox logs in as {h.sshUser} with its own key. Run the setup again after you change {remote ? 'the gate settings' : 'the list of commands'}.
+        </Note>
+      ) : null}
+
+      <div className="max-w-xs">
+        <Field label="Account for Sufox on the server" hint="Created if it does not exist. Not root, and not an account you log in with.">
+          <Input value={serviceUser} onChange={(e) => setServiceUser(e.target.value)} />
+        </Field>
+      </div>
+
+      <div className="space-y-2 rounded-lg bg-sunken p-3">
+        <p className="text-sm font-medium">Let Sufox do it</p>
+        <p className="text-xs text-muted">
+          Sufox logs in once with your own access, {remote ? 'copies the gate program, ' : ''}installs everything as root, checks that the new account works and switches to it. Nothing from this form
+          is stored except the login name.
+        </p>
+        <div className="grid grid-cols-2 gap-3">
+          <Field label="Log in as" hint="An account that is root or may use sudo.">
+            <Input value={adminUser} onChange={(e) => setAdminUser(e.target.value)} />
+          </Field>
+          <Field label="With">
+            <Select value={identity} onChange={(e) => setIdentity(e.target.value)}>
+              {(opts?.identities ?? []).map((i) => (
+                <option key={identityKey(i.identity)} value={identityKey(i.identity)}>
+                  {i.label}
+                </option>
+              ))}
+              <option value="other">Another key file…</option>
+            </Select>
+          </Field>
+          {identity === 'other' ? (
+            <Field label="Key file" hint="Full path. A key with a passphrase works only if your SSH agent holds it.">
+              <Input value={keyPath} onChange={(e) => setKeyPath(e.target.value)} placeholder="/home/you/.ssh/id_ed25519" />
+            </Field>
+          ) : null}
+          <Field
+            label="sudo password"
+            hint={
+              opts?.storedPassword && !opts.adopted
+                ? 'Leave empty to use the password stored for this server. Not needed for root.'
+                : 'Used once, not stored. Leave empty for root or sudo without a password.'
+            }
+          >
+            <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
+          </Field>
+        </div>
+        {remote && opts && opts.gatePlatforms.length === 0 ? (
+          <Note tone="warn">This Sufox installation has no sufox-remote program to copy. Build it (bun tools/build.ts remote) and install Sufox again, or use the script below.</Note>
+        ) : null}
+        <ErrorNote error={run.error} />
+        <Button variant="primary" onClick={() => void run.run()} busy={run.busy} disabled={!serviceUser.trim() || !adminUser.trim() || (identity === 'other' && !keyPath.trim())}>
+          {run.busy ? 'Setting up… this can take a few minutes' : 'Set up the server'}
+        </Button>
+      </div>
+
+      {result ? (
+        <>
+          <Note tone={result.ok ? 'ok' : 'danger'}>{result.message}</Note>
+          {result.output ? <Code className="max-h-56">{result.output}</Code> : null}
+        </>
+      ) : null}
+
+      <details className="text-sm">
+        <summary className="cursor-pointer text-muted">Or run the script yourself</summary>
+        <div className="mt-2 space-y-2">
+          <p className="text-xs text-muted">Read the script, {remote ? 'copy the sufox-remote program next to it, ' : ''}run it as root on the server, then press “I ran it”.</p>
+          <div className="flex flex-wrap gap-2">
+            <Button onClick={() => void getScript.run()} busy={getScript.busy}>
+              Show the setup script
+            </Button>
+            <Button onClick={() => void adopt.run()} busy={adopt.busy} disabled={!serviceUser.trim()} title="Checks that the server accepts Sufox's key for this account, then switches to it">
+              I ran it: check and switch
+            </Button>
+          </div>
+          <ErrorNote error={getScript.error ?? adopt.error} />
+          {script ? <Code className="max-h-72">{script}</Code> : null}
+        </div>
+      </details>
+    </div>
+  );
+}
+
 function ModePanel({ h, onChange }: { h: AdminHost; onChange: () => void }) {
   const [actions, setActions] = useState((h.restrictedActions ?? []).map((a) => a.join(' ')).join('\n'));
   const [audience, setAudience] = useState(h.remote?.audience ?? h.alias);
   const [gatePath, setGatePath] = useState(h.remote?.gatePath ?? '/usr/local/bin/sufox-remote');
-  const [script, setScript] = useState<{ script: string; dedicatedKey: boolean } | null>(null);
-  const [pub, setPub] = useState<string | null>(null);
 
   const setMode = useAction(async (mode: AdminHost['mode']) => {
     await call('hosts.update', { id: h.id, patch: { mode } });
-    setScript(null);
     onChange();
   });
   const saveActions = useAction(async () => {
@@ -438,12 +603,6 @@ function ModePanel({ h, onChange }: { h: AdminHost; onChange: () => void }) {
     await call('hosts.update', { id: h.id, patch: { remote: { audience, gatePath } } });
     onChange();
   });
-  const genKey = useAction(async () => {
-    const r = await call<{ publicKey: string }>('hosts.generateKey', { id: h.id });
-    setPub(r.publicKey);
-    onChange();
-  });
-  const getScript = useAction(async () => setScript(await call<{ script: string; dedicatedKey: boolean }>('hosts.setupScript', { id: h.id })));
 
   const MODES: { id: AdminHost['mode']; title: string; text: string }[] = [
     { id: 'password', title: 'Password', text: 'Sufox enters your sudo password for each approved command. Works with any server; the account behind it has full sudo.' },
@@ -501,35 +660,7 @@ function ModePanel({ h, onChange }: { h: AdminHost; onChange: () => void }) {
         </div>
       ) : null}
 
-      {h.mode !== 'password' ? (
-        <div className="space-y-2 rounded-lg border border-line p-3">
-          <p className="text-sm font-medium">Set up the server</p>
-          <p className="text-xs text-muted">
-            Sufox does not change the server by itself. It prepares a script; read it and run it as root on the server once.
-            {h.mode === 'remote' ? ' Copy the sufox-remote program to the server first.' : ''}
-          </p>
-          <div className="flex flex-wrap gap-2">
-            <Button onClick={() => void genKey.run()} busy={genKey.busy} title="A key used only by Sufox for this server; the script limits what it may do">
-              Create a dedicated SSH key
-            </Button>
-            <Button onClick={() => void getScript.run()} busy={getScript.busy}>
-              Show the setup script
-            </Button>
-          </div>
-          <ErrorNote error={genKey.error ?? getScript.error} />
-          {pub ? (
-            <Note tone="ok">
-              Sufox now connects to this server with its own key. <span className="selectable font-mono text-xs break-all">{pub}</span>
-            </Note>
-          ) : null}
-          {script ? (
-            <>
-              {!script.dedicatedKey ? <Note tone="warn">Without a dedicated key the script cannot restrict what the SSH key may do on the server. Create one first.</Note> : null}
-              <Code className="max-h-72">{script.script}</Code>
-            </>
-          ) : null}
-        </div>
-      ) : null}
+      {h.mode !== 'password' && (h.mode === 'restricted' ? (h.restrictedActions?.length ?? 0) > 0 : h.remote !== null) ? <ServerSetup key={`${h.id}:${h.mode}`} h={h} onChange={onChange} /> : null}
     </div>
   );
 }

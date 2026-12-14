@@ -1,8 +1,11 @@
 /**
  * Server-side setup texts for the two modes that keep no password (spec §7.1).
  *
- * Sufox never runs these itself: it has no root on the server before they are installed. They are shown
- * to the owner, who reviews and runs them as root on the server.
+ * Sufox has no root on a server before these are installed. The owner either reads the script and runs it
+ * as root by hand, or presses "Set up the server" and gives their own admin login for that one run.
+ *
+ * Both scripts give Sufox an account of its own. They refuse to take over root or an account that already
+ * has other SSH keys: replacing those keys would lock the owner out of their own login.
  */
 import { SufoxError } from '@sufox/shared';
 
@@ -34,6 +37,31 @@ export function sudoersRule(user: string, actions: readonly (readonly string[])[
 
 const shq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
+export const SERVICE_USER = /^[a-z_][a-z0-9_-]{0,30}$/;
+
+function checkServiceUser(user: string): void {
+  if (!SERVICE_USER.test(user)) throw new SufoxError('INVALID_REQUEST', 'the account name for Sufox must be lowercase letters, digits, "-" or "_"');
+  if (user === 'root') throw new SufoxError('INVALID_REQUEST', 'Sufox needs an account of its own on the server, not root');
+}
+
+/** Creates the account, or accepts an existing one only if it is not root and holds no keys but Sufox's. */
+function accountBlock(key: string | null): string {
+  const blob = key?.split(/\s+/)[1] ?? '';
+  return `if id "$U" >/dev/null 2>&1; then
+  [ "$(id -u "$U")" != 0 ] || { echo "refusing to use root as the Sufox account" >&2; exit 1; }
+  H=$(getent passwd "$U" | cut -d: -f6)
+  if [ -s "$H/.ssh/authorized_keys" ] && grep -v '^[[:space:]]*$' "$H/.ssh/authorized_keys" | grep -v '^[[:space:]]*#' | grep -qvF -- ${shq(blob || 'no-sufox-key')}; then
+    echo "the account $U already has other SSH keys. Sufox needs an account of its own: choose another account name." >&2
+    exit 1
+  fi
+else
+  useradd --create-home --shell /bin/sh "$U" 2>/dev/null || adduser -D -s /bin/sh "$U"
+  # No usable password, but not "locked": sshd refuses key logins for locked accounts when PAM is off.
+  usermod -p '*' "$U" 2>/dev/null || sed -i "s/^$U:[^:]*:/$U:*:/" /etc/shadow
+fi
+`;
+}
+
 export interface RestrictedSetupInput {
   alias: string;
   user: string;
@@ -43,7 +71,7 @@ export interface RestrictedSetupInput {
 
 export function restrictedSetupScript(i: RestrictedSetupInput): string {
   for (const a of i.actions) checkRestrictedAction(a);
-  if (!/^[a-z_][a-z0-9_-]*$/.test(i.user)) throw new SufoxError('INVALID_REQUEST', 'the SSH user name cannot be used in a sudoers rule');
+  checkServiceUser(i.user);
   const rule = sudoersRule(i.user, i.actions);
   const key = i.publicKey?.trim() ?? null;
   return `#!/bin/sh
@@ -55,12 +83,7 @@ ${key ? `#   - lets Sufox's dedicated key log in as it (no forwarding, no termin
 set -eu
 [ "$(id -u)" = 0 ] || { echo "run this as root" >&2; exit 1; }
 U=${shq(i.user)}
-if ! id "$U" >/dev/null 2>&1; then
-  useradd --create-home --shell /bin/sh "$U" 2>/dev/null || adduser -D -s /bin/sh "$U"
-  # No usable password, but not "locked": sshd refuses key logins for locked accounts when PAM is off.
-  usermod -p '*' "$U" 2>/dev/null || sed -i "s/^$U:[^:]*:/$U:*:/" /etc/shadow
-fi
-${
+${accountBlock(key)}${
   key
     ? `H=$(getent passwd "$U" | cut -d: -f6)
 install -d -m 700 -o "$U" -g "$(id -gn "$U")" "$H/.ssh"
@@ -88,10 +111,12 @@ export interface RemoteSetupInput {
   gatePath: string;
   publicKey: string | null;
   signingKey: { keyId: string; publicKey: string };
+  /** SHA-256 of the gate program Sufox uploaded; the script installs nothing else. */
+  gateSha256?: string;
 }
 
 export function remoteSetupScript(i: RemoteSetupInput): string {
-  if (!/^[a-z_][a-z0-9_-]*$/.test(i.user)) throw new SufoxError('INVALID_REQUEST', 'the SSH user name cannot be used in a sudoers rule');
+  checkServiceUser(i.user);
   const config = JSON.stringify(
     {
       audience: i.audience,
@@ -104,7 +129,8 @@ export function remoteSetupScript(i: RemoteSetupInput): string {
   const key = i.publicKey?.trim() ?? null;
   return `#!/bin/sh
 # Sufox Remote for "${i.alias}" (audience "${i.audience}").
-# Copy the sufox-remote binary next to this script, review, then run as root on the server. It:
+# Review, then run as root on the server with the sufox-remote program next to this script
+# (or its path as the first argument). It:
 #   - installs the gate at ${i.gatePath} (root-owned);
 #   - trusts grants signed by this Sufox installation only (key ${i.signingKey.keyId});
 #   - creates the account "${i.user}" whose key can start the gate and nothing else;
@@ -113,9 +139,22 @@ export function remoteSetupScript(i: RemoteSetupInput): string {
 # To undo: rm -r /etc/sufox-remote /var/lib/sufox-remote ${i.gatePath} /etc/sudoers.d/sufox-remote; userdel -r ${i.user}
 set -eu
 [ "$(id -u)" = 0 ] || { echo "run this as root" >&2; exit 1; }
-[ -f ./sufox-remote ] || { echo "sufox-remote not found next to this script" >&2; exit 1; }
+SRC=\${1:-./sufox-remote}
+[ -f "$SRC" ] || { echo "sufox-remote not found: copy it next to this script" >&2; exit 1; }
 U=${shq(i.user)}
-install -m 755 -o root -g root ./sufox-remote ${shq(i.gatePath)}
+G=${shq(i.gatePath)}
+install -m 755 -o root -g root "$SRC" "$G.new"
+${
+  i.gateSha256
+    ? `[ "$(sha256sum "$G.new" | cut -d' ' -f1)" = ${shq(i.gateSha256)} ] || { rm -f "$G.new"; echo "the uploaded program is not the one Sufox sent" >&2; exit 1; }
+`
+    : ''
+}"$G.new" version >/dev/null 2>&1 || {
+  rm -f "$G.new"
+  echo "sufox-remote cannot start on this server: wrong platform or a missing system library (on Alpine: apk add libstdc++ libgcc). Nothing was changed." >&2
+  exit 1
+}
+mv -f "$G.new" "$G"
 install -d -m 755 -o root -g root /etc/sufox-remote
 install -d -m 700 -o root -g root /var/lib/sufox-remote
 if [ ! -f /etc/sufox-remote/config.json ]; then
@@ -123,16 +162,12 @@ if [ ! -f /etc/sufox-remote/config.json ]; then
 ${config}
 SUFOX_CONFIG
   chmod 644 /etc/sufox-remote/config.json
-else
-  echo "keeping existing /etc/sufox-remote/config.json; add this key to trustedKeys if it is missing:" >&2
+elif ! grep -qF ${shq(`"${i.signingKey.keyId}"`)} /etc/sufox-remote/config.json; then
+  echo "/etc/sufox-remote/config.json exists and does not trust this Sufox. Add to trustedKeys, then run again:" >&2
   echo '  "${i.signingKey.keyId}": "${i.signingKey.publicKey}"' >&2
+  exit 1
 fi
-if ! id "$U" >/dev/null 2>&1; then
-  useradd --create-home --shell /bin/sh "$U" 2>/dev/null || adduser -D -s /bin/sh "$U"
-  # No usable password, but not "locked": sshd refuses key logins for locked accounts when PAM is off.
-  usermod -p '*' "$U" 2>/dev/null || sed -i "s/^$U:[^:]*:/$U:*:/" /etc/shadow
-fi
-${
+${accountBlock(key)}${
   key
     ? `H=$(getent passwd "$U" | cut -d: -f6)
 install -d -m 700 -o "$U" -g "$(id -gn "$U")" "$H/.ssh"

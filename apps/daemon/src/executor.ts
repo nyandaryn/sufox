@@ -2,7 +2,7 @@
 import { chmodSync, existsSync, readFileSync } from 'node:fs';
 import type { ExecutorPort, HostRecord, RunOptions } from '@sufox/core';
 import { hostTarget } from '@sufox/core';
-import { type Operation, type Outcome, probeHost, runOnTarget } from '@sufox/executor';
+import { type Operation, type Outcome, probeHost, runOnTarget, uploadToTarget } from '@sufox/executor';
 import { cleanEnv, systemBinary } from '@sufox/platform';
 import { SufoxError } from '@sufox/shared';
 import { compareWithKnownHosts, discoverAliases, type PinnedHostKey, resolveEffective, scanHostKeys } from '@sufox/ssh';
@@ -84,6 +84,11 @@ export class SystemExecutor implements ExecutorPort {
       env: cleanEnv(),
       ...(this.opts.sshConfigFile ? { configFile: this.opts.sshConfigFile } : {}),
     });
+  }
+
+  async upload(host: HostRecord, localPath: string, name: string) {
+    const { target, authSock } = hostTarget(host, this.opts.authSock);
+    return uploadToTarget(target, localPath, name, { sshBinary: need('ssh'), runtimeDir: this.opts.runtimeDir, baseEnv: cleanEnv(), authSock });
   }
 
   async generateKey(path: string, comment: string): Promise<string> {

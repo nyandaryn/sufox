@@ -67,11 +67,17 @@ What you can do about it, strongest first:
 
 ## The three ways Sufox can get root
 
-| Mode             | What your computer holds                                                  | What a thief of that could do           | Server setup                                |
-| ---------------- | ------------------------------------------------------------------------- | --------------------------------------- | ------------------------------------------- |
-| **Password**     | The sudo password of an account with full sudo                            | Anything on that server                 | None                                        |
-| **Restricted**   | An SSH key that may run only the exact commands you listed                | Those commands                          | Run one script as root                      |
-| **Sufox Remote** | A signing key; the server checks a fresh signature for each exact command | Commands the server's own policy allows | Run one script as root and copy one program |
+| Mode             | What your computer holds                                                  | What a thief of that could do           | Server setup                               |
+| ---------------- | ------------------------------------------------------------------------- | --------------------------------------- | ------------------------------------------ |
+| **Password**     | The sudo password of an account with full sudo                            | Anything on that server                 | None                                       |
+| **Restricted**   | An SSH key that may run only the exact commands you listed                | Those commands                          | One step in the app, or one script by hand |
+| **Sufox Remote** | A signing key; the server checks a fresh signature for each exact command | Commands the server's own policy allows | One step in the app, or one script by hand |
+
+To set a server up for Restricted or Remote mode, press **Set up the server** in its card. You give a login
+of your own that is root or may use sudo (and its sudo password, used once and not stored). Sufox creates
+a separate account for itself on the server, with a key only Sufox holds, and switches to it after
+checking that it works. It never replaces the keys of your own login, and refuses to use root or an
+account that already has someone's keys. If you prefer, the same card shows the script to run yourself.
 
 In Restricted and Remote modes the limits are enforced by the server, so they hold even if your computer
 is compromised. Password mode is the easiest start and the weakest.

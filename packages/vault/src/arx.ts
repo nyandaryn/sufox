@@ -338,10 +338,13 @@ export class ArxVault implements VaultProvider {
 
   private summarize(id: string, item: Record<string, unknown>): ArxItemSummary | null {
     const type = typeof item.type === 'string' ? item.type : '';
-    if (type !== 'login' && type !== 'note' && type !== 'ssh') return null;
+    if (type !== 'login' && type !== 'note' && type !== 'ssh' && type !== 'server') return null;
     if (typeof item.trashedAt === 'string') return null;
-    const login = (item.login ?? {}) as Record<string, unknown>;
-    const uris = Array.isArray(login.uris) ? login.uris.map((u) => (typeof (u as { uri?: unknown })?.uri === 'string' ? (u as { uri: string }).uri : '')).filter(Boolean) : [];
+    // A "server" item keeps the account and its password under `server`, with the address instead of URIs.
+    const server = type === 'server' ? ((item.server ?? {}) as Record<string, unknown>) : null;
+    const login = server ?? ((item.login ?? {}) as Record<string, unknown>);
+    const address = server && typeof server.host === 'string' && server.host !== '' ? [`${server.host}${typeof server.port === 'number' && server.port !== 22 ? `:${server.port}` : ''}`] : [];
+    const uris = server ? address : Array.isArray(login.uris) ? login.uris.map((u) => (typeof (u as { uri?: unknown })?.uri === 'string' ? (u as { uri: string }).uri : '')).filter(Boolean) : [];
     const fields = Array.isArray(item.fields)
       ? item.fields
           .filter((f) => typeof (f as { name?: unknown })?.name === 'string' && typeof (f as { value?: unknown })?.value === 'string' && (f as { value: string }).value !== '')
@@ -376,9 +379,9 @@ export class ArxVault implements VaultProvider {
       if (!summary) continue;
       const hay = `${summary.name}\n${summary.username}\n${summary.uris.join('\n')}`.toLowerCase();
       if (q === '' || hay.includes(q)) out.push(summary);
-      if (out.length >= limit) break;
     }
-    return out.sort((a, b) => a.name.localeCompare(b.name));
+    // Server items are what a sudo password belongs to: they come first.
+    return out.sort((a, b) => Number(b.type === 'server') - Number(a.type === 'server') || a.name.localeCompare(b.name)).slice(0, limit);
   }
 
   async describe(locator: string): Promise<ArxItemSummary | null> {
@@ -412,7 +415,7 @@ export class ArxVault implements VaultProvider {
     if (!item) throw new SufoxError('VAULT_UNAVAILABLE', 'the linked Arx item could not be decrypted; sign in to Arx again');
     if (typeof item.trashedAt === 'string') throw new SufoxError('CREDENTIAL_MISSING', 'the linked Arx item is in the trash');
     let value: unknown;
-    if (field === null) value = (item.login as Record<string, unknown> | undefined)?.password;
+    if (field === null) value = ((item.type === 'server' ? item.server : item.login) as Record<string, unknown> | undefined)?.password;
     else if (Array.isArray(item.fields)) {
       value = (item.fields.find((f) => (f as { name?: unknown })?.name === field) as { value?: unknown } | undefined)?.value;
     }

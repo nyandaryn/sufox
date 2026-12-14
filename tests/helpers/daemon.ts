@@ -18,7 +18,7 @@ export interface TestDaemon {
 }
 
 export async function startTestDaemon(
-  opts: { executor?: ExecutorPort; osAuth?: OsAuthPort; trustSelf?: boolean; sshConfigFile?: string; knownHostsFile?: string; realKeychain?: boolean } = {},
+  opts: { executor?: ExecutorPort; osAuth?: OsAuthPort; trustSelf?: boolean; sshConfigFile?: string; knownHostsFile?: string; realKeychain?: boolean; gateDir?: string } = {},
 ): Promise<TestDaemon> {
   // Unix socket paths are short: keep the directory name small.
   const home = mkdtempSync(join(tmpdir(), 'sfx-'));
@@ -36,6 +36,7 @@ export async function startTestDaemon(
     ...(opts.realKeychain ? {} : { keychain: new MemoryVault('keychain') }),
     ...(opts.sshConfigFile ? { sshConfigFile: opts.sshConfigFile } : {}),
     ...(opts.knownHostsFile ? { knownHostsFile: opts.knownHostsFile } : {}),
+    ...(opts.gateDir ? { gateDir: opts.gateDir } : {}),
   });
   const clients: RpcClient[] = [];
   return {

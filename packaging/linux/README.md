@@ -1,10 +1,10 @@
 # Linux packaging
 
-| File                         | Purpose                                                                                                                                 |
-| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `install.sh`                 | Copies `sufox` and `sufox-desktop` into place. As root: system-wide, with the polkit policy. As a user: `~/.local/bin`.                 |
-| `science.sufox.policy`       | polkit action `science.sufox.approve`: lets an approval require your password or fingerprint in the system's dialog. Root-only install. |
-| `sufox.desktop`, `sufox.png` | Menu entry. It runs `sufox ui`, which asks the broker to show the app.                                                                  |
+| File                         | Purpose                                                                                                                                                                                                          |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `install.sh`                 | Copies `sufox` and `sufox-desktop` into place, and the `sufox-remote-linux-*` gate programs into `lib/sufox` (used by “Set up the server”). As root: system-wide, with the polkit policy. As a user: `~/.local`. |
+| `science.sufox.policy`       | polkit action `science.sufox.approve`: lets an approval require your password or fingerprint in the system's dialog. Root-only install.                                                                          |
+| `sufox.desktop`, `sufox.png` | Menu entry. It runs `sufox ui`, which asks the broker to show the app.                                                                                                                                           |
 
 The systemd user unit is written by `sufox init` (`~/.config/systemd/user/sufox.service`), because it
 carries the absolute path of the installed binary. `sufox init --no-autostart` skips it.

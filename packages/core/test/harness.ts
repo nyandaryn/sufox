@@ -59,6 +59,11 @@ export class FakeExecutor implements ExecutorPort {
     this.generated.push(path);
     return 'ssh-ed25519 AAAATEST sufox';
   }
+  uploads: string[] = [];
+  async upload(_h: HostRecord, localPath: string, name: string) {
+    this.uploads.push(localPath);
+    return { dir: '/tmp/sufox-setup.abcdef', path: `/tmp/sufox-setup.abcdef/${name}`, sha256: 'f'.repeat(64) };
+  }
 }
 
 export function ok(stdout = 'done\n', exitCode = 0): Outcome {

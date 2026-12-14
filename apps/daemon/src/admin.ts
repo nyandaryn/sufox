@@ -37,6 +37,15 @@ const S = {
     limit: z.number().int().min(1).max(500).optional(),
   }),
   id: z.object({ id: Id }),
+  setupScript: z.object({ id: Id, serviceUser: z.string().max(32).optional() }),
+  adoptSetup: z.object({ id: Id, serviceUser: z.string().max(32) }),
+  runSetup: z.object({
+    id: Id,
+    serviceUser: z.string().max(32),
+    adminUser: z.string().min(1).max(64),
+    identity: z.discriminatedUnion('kind', [z.object({ kind: z.literal('current') }), z.object({ kind: z.literal('own') }), z.object({ kind: z.literal('file'), path: z.string().min(2).max(1024) })]),
+    sudoPassword: z.string().max(1024).optional(),
+  }),
   approve: z.object({
     id: Id,
     specDigest: z.string().length(64),
@@ -204,7 +213,16 @@ export function adminHandler(deps: AdminDeps) {
     'hosts.delete': (conn, p) => broker.adminDeleteHost(parse(S.id, p).id, ctx(conn)),
     'hosts.probe': (_c, p) => broker.adminProbeHost(parse(S.id, p).id),
     'hosts.generateKey': (conn, p) => broker.adminGenerateHostKey(parse(S.id, p).id, ctx(conn)),
-    'hosts.setupScript': (_c, p) => broker.adminSetupScript(parse(S.id, p).id),
+    'hosts.setupScript': (_c, p) => {
+      const q = parse(S.setupScript, p);
+      return broker.adminSetupScript(q.id, q.serviceUser);
+    },
+    'hosts.setupOptions': (_c, p) => broker.adminSetupOptions(parse(S.id, p).id),
+    'hosts.runSetup': (conn, p) => {
+      const q = parse(S.runSetup, p);
+      return broker.adminRunSetup({ id: q.id, serviceUser: q.serviceUser, adminUser: q.adminUser, identity: q.identity, ...(q.sudoPassword ? { sudoPassword: q.sudoPassword } : {}) }, ctx(conn));
+    },
+    'hosts.adoptSetup': (conn, p) => broker.adminAdoptSetup(parse(S.adoptSetup, p), ctx(conn)),
 
     'credentials.set': (conn, p) => {
       const q = parse(S.credSet, p);
