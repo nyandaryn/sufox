@@ -13,6 +13,8 @@ class FakeArx extends ArxVault {
   open = true;
   failSync = false;
   unreadable: string[] = [];
+  skipped: ArxServerList['skipped'] = [];
+  otherTypes: Record<string, number> = {};
   override get unlocked() {
     return this.open;
   }
@@ -22,7 +24,7 @@ class FakeArx extends ArxVault {
   override async serverItems(): Promise<ArxServerList> {
     if (!this.open) throw new SufoxError('VAULT_LOCKED', 'locked');
     if (this.failSync) throw new SufoxError('VAULT_UNAVAILABLE', 'the Arx server is unreachable');
-    return { servers: structuredClone(this.items), trashed: [], unreadable: this.unreadable };
+    return { servers: structuredClone(this.items), trashed: [], unreadable: this.unreadable, skipped: this.skipped, otherTypes: this.otherTypes, undecryptable: 0 };
   }
   override async get(locator: string): Promise<Uint8Array> {
     const { itemId } = parseArxLocator(locator);
@@ -67,6 +69,19 @@ function setup() {
 }
 
 describe('servers from Arx', () => {
+  test('when nothing can be added, the sync says why: items of other types, servers missing an account', async () => {
+    const { w, arx, sync } = setup();
+    arx.otherTypes = { login: 12, note: 2 };
+    let view = await sync();
+    expect(view.servers).toBe(0);
+    expect(view.notes.find((n) => n.name === 'Arx')?.text).toContain('it has: 12 login, 2 note');
+    arx.skipped = [{ id: 'srv-1', name: 'Web', why: 'it has no account (user name) in Arx: Sufox needs the account it logs in as' }];
+    view = await sync();
+    expect(view.notes).toContainEqual({ itemId: 'srv-1', name: 'Web', tone: 'warn', text: expect.stringContaining('not added: it has no account') });
+    expect(w.broker.hosts.list()).toEqual([]);
+    w.broker.stop();
+  });
+
   test('a new item becomes an unverified host with its password linked; nothing runs until the fingerprint is compared', async () => {
     const { w, arx, host, sync, sudo } = setup();
     const item = server();

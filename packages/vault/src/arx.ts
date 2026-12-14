@@ -59,6 +59,12 @@ export interface ArxServerList {
   trashed: string[];
   /** Ids of items that could not be decrypted or parsed: neither present nor known to be gone. */
   unreadable: string[];
+  /** Server items that were read but lack what Sufox needs, and why: shown to the owner. */
+  skipped: { id: string; name: string; why: string }[];
+  /** How many live items of each other type there are (login, note, ssh, ...): no names, no contents. */
+  otherTypes: Record<string, number>;
+  /** Items that could not be decrypted at all. */
+  undecryptable: number;
 }
 
 const HOST_KEY_FIELDS = new Set(['host key', 'host keys', 'hostkey', 'hostkeys', 'ssh host key', 'ssh host keys', 'host fingerprint', 'fingerprint', 'known_hosts']);
@@ -452,24 +458,40 @@ export class ArxVault implements VaultProvider {
   async serverItems(): Promise<ArxServerList> {
     const s = this.need();
     await this.sync();
-    const out: ArxServerList = { servers: [], trashed: [], unreadable: [] };
+    const out: ArxServerList = { servers: [], trashed: [], unreadable: [], skipped: [], otherTypes: {}, undecryptable: 0 };
     for (const record of s.items.values()) {
       const item = await this.decryptItem(s, record);
       if (!item) {
         out.unreadable.push(record.id);
+        out.undecryptable++;
         continue;
       }
-      if (item.type !== 'server') continue;
+      if (item.type !== 'server') {
+        if (typeof item.trashedAt !== 'string') {
+          const type = typeof item.type === 'string' ? item.type.slice(0, 20) : 'unknown';
+          out.otherTypes[type] = (out.otherTypes[type] ?? 0) + 1;
+        }
+        continue;
+      }
       if (typeof item.trashedAt === 'string') {
         out.trashed.push(record.id);
         continue;
       }
+      const name = typeof item.name === 'string' ? item.name.slice(0, 200) : '';
       const server = (item.server ?? {}) as Record<string, unknown>;
       const host = typeof server.host === 'string' ? server.host.trim() : '';
       const username = typeof server.username === 'string' ? server.username.trim() : '';
       const port = server.port === undefined || server.port === null ? 22 : server.port;
-      if (!host || !username || typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
+      const why = !host
+        ? 'it has no address in Arx'
+        : !username
+          ? 'it has no account (user name) in Arx: Sufox needs the account it logs in as'
+          : typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535
+            ? 'its port in Arx is not a valid port'
+            : null;
+      if (why) {
         out.unreadable.push(record.id);
+        out.skipped.push({ id: record.id, name: name || host, why });
         continue;
       }
       const fields = Array.isArray(item.fields) ? (item.fields as { name?: unknown; value?: unknown }[]) : [];
@@ -478,9 +500,9 @@ export class ArxVault implements VaultProvider {
       const parsed = parseHostKeyText(keyText);
       out.servers.push({
         id: record.id,
-        name: typeof item.name === 'string' ? item.name.slice(0, 200) : '',
+        name,
         host: host.slice(0, 253),
-        port,
+        port: port as number,
         username: username.slice(0, 64),
         hasPassword: typeof server.password === 'string' && server.password !== '',
         hostKeys: parsed.keys,

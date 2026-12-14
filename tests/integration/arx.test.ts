@@ -125,9 +125,13 @@ describe.skipIf(!arxAvailable())('Arx vault provider', () => {
       server: { host: 'keyed.example', port: 22, username: 'ops', password: 'keyed-sudo-pass', sshKeyId: null },
     });
     const binned = await account.putItem({ ...base, name: 'sync binned', fields: [], trashedAt: now, server: { host: 'binned.example', username: 'ops', password: 'p', sshKeyId: null } });
+    const nameless = await account.putItem({ ...base, name: 'sync nameless', fields: [], server: { host: 'nameless.example', port: 22, username: '', password: 'p', sshKeyId: null } });
     const vault = new ArxVault({ serverUrl: server.url, email });
     await vault.login(master);
     const list = await vault.serverItems();
+    expect(list.skipped).toContainEqual({ id: nameless, name: 'sync nameless', why: expect.stringContaining('no account') });
+    expect(list.otherTypes.login ?? 0).toBeGreaterThan(0);
+    expect(list.undecryptable).toBe(0);
     expect(list.servers.find((s) => s.id === keyed)).toEqual({
       id: keyed,
       name: 'sync keyed',

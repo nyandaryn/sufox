@@ -203,6 +203,7 @@ async function startLocked(
     isAlive,
     insecureDevMode,
     hardening: { nonDumpable, peerCredentials: peerProbe },
+    log,
     onNeedUi: () => void startUi('requests', undefined),
     gateBinary: (arch, libc) => {
       const name = `sufox-remote-linux-${arch}${libc === 'musl' ? '-musl' : ''}`;

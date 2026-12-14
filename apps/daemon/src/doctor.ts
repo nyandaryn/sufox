@@ -120,6 +120,19 @@ export async function runDoctor(d: DoctorDeps): Promise<DoctorReport> {
     );
   }
 
+  const arx = d.broker.arxSyncView();
+  if (arx.enabled && arx.ready) {
+    const problems = arx.notes.filter((n) => n.tone !== 'info').length;
+    add(
+      'arx-sync',
+      arx.error ? 'warn' : 'info',
+      'Servers from Arx',
+      arx.error
+        ? `the last sync failed: ${arx.error}`
+        : `${arx.servers} server item(s) in Arx${arx.at ? `, synced ${arx.at}` : ', not synced yet'}${problems ? `; ${problems} need attention in the Servers view` : ''}`,
+    );
+  }
+
   add(
     'agent',
     d.authSock ? 'ok' : 'info',

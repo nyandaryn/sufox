@@ -94,6 +94,8 @@ export interface BrokerDeps {
   onNeedUi?: (reason: string) => void;
   insecureDevMode?: boolean;
   hardening?: { nonDumpable: boolean; peerCredentials: boolean };
+  /** A line for the broker's log (the journal): counts and states only, never names or secrets. */
+  log?: (line: string) => void;
   /** Local path of the Sufox Remote gate program for a target platform, or null if this installation has none. */
   gateBinary?: (arch: 'x64' | 'arm64', libc: 'glibc' | 'musl') => string | null;
   /** Where the owner's own SSH keys are looked for when they set a server up. Defaults to the home directory. */
@@ -2191,10 +2193,29 @@ export class Broker {
         this.requireUnlocked();
         const list = await arx.serverItems();
         const notes: ArxSyncNote[] = [];
+        for (const s of list.skipped ?? []) notes.push({ itemId: s.id, name: s.name || 'a server', tone: 'warn', text: `not added: ${s.why}` });
+        if (list.undecryptable > 0) {
+          notes.push({ itemId: '', name: 'Arx', tone: 'warn', text: `${list.undecryptable} item(s) could not be decrypted with this account's key, so they were skipped` });
+        }
+        if (list.servers.length === 0 && (list.skipped ?? []).length === 0) {
+          const others = Object.entries(list.otherTypes ?? {})
+            .map(([type, n]) => `${n} ${type}`)
+            .join(', ');
+          notes.push({
+            itemId: '',
+            name: 'Arx',
+            tone: 'info',
+            text: `no items of type "Server" in this Arx account${others ? ` (it has: ${others})` : ''}. Sufox picks up only Server items: add each server in Arx under «Серверы», or open a login and use "Use an Arx item" on the server here`,
+          });
+        }
         await this.applyArx(list.servers, new Set(list.unreadable), notes);
+        this.deps.log?.(
+          `arx sync (${trigger}): ${list.servers.length} server item(s), ${(list.skipped ?? []).length} skipped, ${list.undecryptable} undecryptable, other types ${JSON.stringify(list.otherTypes ?? {})}`,
+        );
         this.arxLast = { at: this.iso(), error: null, servers: list.servers.length, notes };
       } catch (e) {
         this.arxLast = { ...this.arxLast, at: this.iso(), error: e instanceof SufoxError ? e.message : 'the sync failed' };
+        this.deps.log?.(`arx sync (${trigger}) failed: ${e instanceof SufoxError ? e.code : 'error'}`);
         if (trigger === 'ui') throw e;
       } finally {
         this.arxRun = null;
