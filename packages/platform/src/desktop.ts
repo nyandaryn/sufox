@@ -70,25 +70,64 @@ export function launchUi(l: UiLaunch): number | null {
   }
 }
 
-/** Best-effort desktop notification. Carries no command text: notifications are visible on lock screens. */
+/** How long an approval notification stays on screen; the request itself keeps waiting in the app. */
+export const NOTIFY_EXPIRE_MS = 30_000;
+
+/** The id of the notification on screen, so the next one replaces it and a decision can close it. */
+let shownId: number | null = null;
+
+function notifyEnv(): Record<string, string> {
+  return cleanEnv({
+    DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS,
+    XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR,
+    DISPLAY: process.env.DISPLAY,
+    WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY,
+  });
+}
+
+/**
+ * Best-effort desktop notification. Carries no command text: notifications are visible on lock screens.
+ * Normal urgency with a timeout (critical ones never expire on KDE and GNOME), transient so it stays out of the
+ * notification history, and it replaces the previous Sufox notification instead of stacking another.
+ */
 export function notify(summary: string, body: string): void {
   const bin = systemBinary('notify-send');
   if (!bin) return;
   try {
-    const proc = Bun.spawn([bin, '--app-name=Sufox', '--icon=dialog-password', '--urgency=critical', '--', summary, body], {
+    const args = [bin, '--app-name=Sufox', '--icon=dialog-password', '--urgency=normal', `--expire-time=${NOTIFY_EXPIRE_MS}`, '--transient', '--print-id'];
+    if (shownId !== null) args.push(`--replace-id=${shownId}`);
+    const proc = Bun.spawn([...args, '--', summary, body], { stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', env: notifyEnv() });
+    proc.unref();
+    void new Response(proc.stdout)
+      .text()
+      .then((text) => {
+        const id = Number.parseInt(text.trim(), 10);
+        if (Number.isSafeInteger(id) && id > 0) shownId = id;
+      })
+      .catch(() => {});
+  } catch {
+    // no notification service: the request still waits in the UI
+  }
+}
+
+/** Takes the Sufox notification off the screen, if one is shown: nothing is waiting any more. */
+export function closeNotification(): void {
+  const id = shownId;
+  shownId = null;
+  if (id === null) return;
+  const bin = systemBinary('gdbus');
+  if (!bin) return;
+  try {
+    const args = ['call', '--session', '--dest', 'org.freedesktop.Notifications', '--object-path', '/org/freedesktop/Notifications'];
+    const proc = Bun.spawn([bin, ...args, '--method', 'org.freedesktop.Notifications.CloseNotification', String(id)], {
       stdin: 'ignore',
       stdout: 'ignore',
       stderr: 'ignore',
-      env: cleanEnv({
-        DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS,
-        XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR,
-        DISPLAY: process.env.DISPLAY,
-        WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY,
-      }),
+      env: notifyEnv(),
     });
     proc.unref();
   } catch {
-    // no notification service: the request still waits in the UI
+    // it expires by itself
   }
 }
 

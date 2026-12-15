@@ -9,7 +9,22 @@ import { chmodSync, existsSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { type AdminContext, Broker, type ExecutorPort, type OsAuthPort, openDatabase, SettingsStore } from '@sufox/core';
 import { type Connection, listenRpc, type RpcServer, socketAlive } from '@sufox/ipc';
-import { cleanEnv, ensurePrivateDir, exeOf, findUiBinary, hardenProcess, isAlive, lockInstance, notify, polkitOsAuth, readProc, resolvePaths, type SufoxPaths, systemBinary } from '@sufox/platform';
+import {
+  cleanEnv,
+  closeNotification,
+  ensurePrivateDir,
+  exeOf,
+  findUiBinary,
+  hardenProcess,
+  isAlive,
+  lockInstance,
+  notify,
+  polkitOsAuth,
+  readProc,
+  resolvePaths,
+  type SufoxPaths,
+  systemBinary,
+} from '@sufox/platform';
 import { SufoxError } from '@sufox/shared';
 import { ArxVault, FileVault, KeychainVault, type VaultProvider, Vaults } from '@sufox/vault';
 import { adminHandler } from './admin.ts';
@@ -226,6 +241,8 @@ async function startLocked(
     if (desktopNotifications && event === 'request' && (data as { pending?: boolean }).pending && broker.getSettings().notifications) {
       // No command text here: notifications show on lock screens and in history.
       notify('Sufox: approval needed', `A request for ${(data as { host?: string }).host ?? 'a server'} is waiting in Sufox.`);
+    } else if (event === 'request' && broker.status().pendingRequests === 0) {
+      closeNotification();
     }
   });
 
