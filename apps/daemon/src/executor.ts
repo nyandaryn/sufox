@@ -98,7 +98,9 @@ export class SystemExecutor implements ExecutorPort {
       const { target } = hostTarget(host, undefined);
       const result = await probeHost(target, { sshBinary: need('setsid'), runtimeDir: this.opts.runtimeDir, baseEnv: env, prepare: localPrepare(env) });
       if (noNewPrivileges()) {
-        result.problems.push('The Sufox broker runs with "no new privileges", so sudo cannot work from it. Run "sufox init" again to update its service, then restart it.');
+        result.problems.push(
+          'The Sufox broker runs with "no new privileges" (an old service set it, or a sandboxed program started the broker), so sudo cannot work from it. Run "sufox daemon stop", then "sufox init" to update its service and start it again.',
+        );
       }
       return result;
     }

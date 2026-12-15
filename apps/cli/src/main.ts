@@ -10,6 +10,7 @@ import { existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } 
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { type DoctorReport, runDaemon } from '@sufox/daemon';
+import { noNewPrivileges } from '@sufox/executor';
 import { RpcClient, socketAlive } from '@sufox/ipc';
 import { runMcp } from '@sufox/mcp';
 import { autostartState, cleanEnv, ensurePrivateDir, installAutostart, resolvePaths, systemBinary } from '@sufox/platform';
@@ -517,6 +518,20 @@ async function waitForSocket(path: string, ms: number): Promise<boolean> {
   return false;
 }
 
+/** Starts the broker as a transient systemd user unit, outside the caller's process tree. */
+async function startTransient(pass: Record<string, string | undefined>): Promise<boolean> {
+  const systemdRun = systemBinary('systemd-run');
+  if (!systemdRun) return false;
+  const env = Object.entries(pass).flatMap(([k, v]) => (v === undefined ? [] : [`--setenv=${k}=${v}`]));
+  const run = Bun.spawn([systemdRun, '--user', '--collect', '--quiet', '--unit=sufox-broker', ...env, '--', ...selfCommand(), 'daemon', 'run'], {
+    stdin: 'ignore',
+    stdout: 'ignore',
+    stderr: 'ignore',
+    env: cleanEnv({ DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR }),
+  });
+  return (await run.exited) === 0;
+}
+
 async function startDetached(): Promise<boolean> {
   const paths = resolvePaths();
   if (await socketAlive(paths.agentSocket)) return true;
@@ -524,12 +539,18 @@ async function startDetached(): Promise<boolean> {
   const pass: Record<string, string | undefined> = {};
   // The broker gets a fixed, small environment: nothing the caller exported can load code into it.
   for (const k of PASS_ENV) pass[k] = process.env[k];
+  // A child keeps "no new privileges", and with it sudo on this computer cannot work. A caller that has it
+  // (an agent inside a sandboxed app such as the ChatGPT desktop app) has the user's systemd start the broker.
+  if (noNewPrivileges() && (await startTransient(pass))) return waitForSocket(paths.agentSocket, 8000);
   const log = openSync(join(paths.dataDir, 'daemon.log'), 'a', 0o600);
   const setsid = systemBinary('setsid');
   const proc = Bun.spawn([...(setsid ? [setsid] : []), ...selfCommand(), 'daemon', 'run'], { stdin: 'ignore', stdout: log, stderr: log, env: cleanEnv(pass) });
   proc.unref();
   return waitForSocket(paths.agentSocket, 8000);
 }
+
+/** The systemd user unit runs the broker of the default paths; one with its own SUFOX_HOME is not its. */
+const ownsUnit = () => !process.env.SUFOX_HOME;
 
 async function cmdDaemon(p: Parsed, json: boolean): Promise<number> {
   const sub = p.positional[1];
@@ -547,7 +568,7 @@ async function cmdDaemon(p: Parsed, json: boolean): Promise<number> {
     }
     const auto = await autostartState();
     let ok = false;
-    if (auto.installed) {
+    if (auto.installed && ownsUnit()) {
       const systemctl = systemBinary('systemctl');
       if (systemctl) {
         await Bun.spawn([systemctl, '--user', 'start', 'sufox.service'], { stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' }).exited;
@@ -562,7 +583,7 @@ async function cmdDaemon(p: Parsed, json: boolean): Promise<number> {
   if (sub === 'stop') {
     const auto = await autostartState();
     const systemctl = systemBinary('systemctl');
-    if (auto.active && systemctl) await Bun.spawn([systemctl, '--user', 'stop', 'sufox.service'], { stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' }).exited;
+    if (auto.active && systemctl && ownsUnit()) await Bun.spawn([systemctl, '--user', 'stop', 'sufox.service'], { stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' }).exited;
     else {
       try {
         const pid = Number(readFileSync(join(paths.runtimeDir, 'daemon.pid'), 'utf8').trim());

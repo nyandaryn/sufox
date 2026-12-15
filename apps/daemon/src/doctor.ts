@@ -115,7 +115,7 @@ export async function runDoctor(d: DoctorDeps): Promise<DoctorReport> {
       nnp ? 'fail' : 'ok',
       'This computer',
       nnp
-        ? 'the broker runs with "no new privileges", so sudo here cannot work. Run `sufox init` again (it rewrites the service) and restart the broker'
+        ? 'the broker runs with "no new privileges" (an old service set it, or a sandboxed program started the broker), so sudo here cannot work. Run `sufox daemon stop`, then `sufox init` (it rewrites the service and starts the broker again)'
         : 'sudo can be used from the broker; each call asks for the password and leaves nothing cached',
     );
   }

@@ -117,7 +117,10 @@ function refusal(why: Refusal, detail: string): SufoxError {
     case 'password':
       return new SufoxError('CREDENTIAL_MISSING', 'sudo on this computer asks for a password and none is stored for it');
     case 'nonewprivs':
-      return new SufoxError('UNSUPPORTED_CONFIGURATION', 'the Sufox broker runs with "no new privileges", so sudo cannot work from it; run "sufox init" again to update its service, then restart it');
+      return new SufoxError(
+        'UNSUPPORTED_CONFIGURATION',
+        'the Sufox broker runs with "no new privileges" (an old service set it, or a sandboxed program started the broker), so sudo cannot work from it; run "sufox daemon stop", then "sufox init" to update its service and start it again',
+      );
     case 'tty':
       return new SufoxError('UNSUPPORTED_CONFIGURATION', 'sudo on this computer requires a terminal (requiretty); Sufox runs without one');
     case 'denied':
